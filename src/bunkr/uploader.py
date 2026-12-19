@@ -4,6 +4,7 @@ import asyncio
 import dataclasses
 import datetime  # noqa: TC003
 import logging
+from time import monotonic
 from typing import TYPE_CHECKING, ClassVar, Self
 
 from aiohttp import ClientConnectionError, ClientError, ClientPayloadError, ClientResponseError
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _NODE_ATTEMPTS = 3
+_COOLDOWN_THRESHOLD = 3
+_COOLDOWN_SECONDS = 300
 
 
 def _failed_upload(upload: FileUpload) -> UploadResponse:
@@ -56,6 +59,8 @@ class BunkrUploader(ApiProxy):
 
     _api: BunkrAPI = dataclasses.field(init=False)
     _sem: asyncio.BoundedSemaphore = dataclasses.field(init=False)
+    _consecutive_502s: dict[URL, int] = dataclasses.field(init=False, default_factory=dict)
+    _cooldowns: dict[URL, float] = dataclasses.field(init=False, default_factory=dict)
 
     def __post_init__(self) -> None:
         self._api = BunkrAPI(self.config.token, self.config.chunk_size or 0)
@@ -96,34 +101,55 @@ class BunkrUploader(ApiProxy):
                     continue
                 raise FileUploadError(upload) from e.__cause__
 
+    def _record_502(self, server: URL) -> None:
+        # Parallel uploads can finish after the cooldown starts. Don't extend it.
+        now = monotonic()
+        if self._cooldowns.get(server, 0) > now:
+            return
+        count = self._consecutive_502s.get(server, 0) + 1
+        if count < _COOLDOWN_THRESHOLD:
+            self._consecutive_502s[server] = count
+            return
+        self._consecutive_502s.pop(server, None)
+        self._cooldowns[server] = now + _COOLDOWN_SECONDS
+        logger.debug("HTTP 502: cooling down %s for %d seconds", server, _COOLDOWN_SECONDS)
+
     async def _upload(self, upload: FileUpload, server: URL) -> UploadResponse:
-        """Upload a file in chunks with retry mechanism."""
+        """Track one outcome per file attempt, including chunked uploads."""
         info = await self._api.check()
         for attempt in range(self.config.retries):
             try:
                 if upload.size <= info.chunkSize.max:
-                    return await self._direct_upload(upload, server)
-
+                    result = await self._direct_upload(upload, server)
                 else:
-                    return await self._chunked_upload(upload, server)
+                    result = await self._chunked_upload(upload, server)
 
             except FileUploadError as e:
                 cause = e.__cause__ or e
+                bad_gateway = is_bad_gateway(cause)
+                if bad_gateway:
+                    self._record_502(server)
+                else:
+                    self._consecutive_502s.pop(server, None)
                 if attempt < self.config.retries - 1:
                     msg = f"{cause} (attempt {attempt + 1}/{self.config.retries})"
                     logger.error(msg, extra=UPLOAD_DETAIL)
                     await asyncio.sleep(self.config.delay)
-                    if is_bad_gateway(cause):
+                    if bad_gateway:
                         server = await self._request_upload_server(previous=server)
                     continue
 
                 msg = f"Skipping upload of '{upload.path}' after {self.config.retries} failed attempt(s) ({str(cause)[:40]}"
                 logger.error(msg, exc_info=cause)
+            else:
+                self._consecutive_502s.pop(server, None)
+                self._cooldowns.pop(server, None)
+                return result
 
         return _failed_upload(upload)
 
     async def _request_upload_server(self, *, previous: URL | None = None) -> URL:
-        # The node endpoint may return the same server after a 502.
+        candidates = []
         for attempt in range(1, _NODE_ATTEMPTS + 1):
             try:
                 node_response = await self._api.node()
@@ -151,19 +177,27 @@ class BunkrUploader(ApiProxy):
                 raise RuntimeError("Unable to get server to upload")
 
             server = node_response.url.with_path("/api/")
-            if server != previous:
-                if previous is not None:
-                    logger.info(
-                        "HTTP 502: switching from %s to %s", previous, server, extra=UPLOAD_DETAIL
-                    )
-                    logger.info("server = %r", server)
-                return server
+            if self._cooldowns.get(server, 0) <= monotonic():
+                self._cooldowns.pop(server, None)
+                if server != previous:
+                    break
+            candidates.append(server)
+        else:
+            # Prefer the previous node over a cooling node. If all are cooling,
+            # try the first one due back instead of blocking the entire queue.
+            server = min(candidates, key=lambda url: self._cooldowns.get(url, 0))
+            if server in self._cooldowns:
+                logger.debug("No server outside cooldown available. Trying %s", server)
 
-        logger.warning(
-            "No alternative server returned after HTTP 502. Retrying %s",
-            server,
-            extra=UPLOAD_DETAIL,
-        )
+        if server == previous:
+            logger.warning(
+                "No alternative server returned after HTTP 502. Retrying %s",
+                server,
+                extra=UPLOAD_DETAIL,
+            )
+        elif previous is not None:
+            logger.info("HTTP 502: switching from %s to %s", previous, server, extra=UPLOAD_DETAIL)
+            logger.info("server = %r", server)
         return server
 
     async def _get_album_id(self, album_name: str) -> int:

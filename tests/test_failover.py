@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -169,3 +170,109 @@ class FailoverTests(unittest.IsolatedAsyncioTestCase):
                 [(0, b"ab"), (0, b"ab"), (1, b"c")],
             ),
         )
+
+
+class CooldownTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.client = BunkrUploader(Config(token="test", retries=1, delay=0, chunk_size=2))
+        self.clock = self.enterContext(patch("bunkr.uploader.monotonic", return_value=100))
+        info = SimpleNamespace(chunkSize=SimpleNamespace(max=2))
+        self.enterContext(patch.object(BunkrAPI, "check", return_value=info))
+        self.request = self.enterContext(patch.object(BunkrAPI, "_request_json"))
+        self.enterContext(progress.new_progress())
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def sample(self, name="sample", data=b"a"):
+        path = self.folder / name
+        path.write_bytes(data)
+        return FileUpload.create(path)
+
+    async def fail(self, server, status=502):
+        self.request.side_effect = [http_error(status)]
+        with self.assertLogs("bunkr.uploader", level="ERROR"):
+            result = await self.client._upload(self.sample(), server)
+        self.assertFalse(result.success)
+
+    async def succeed(self, server):
+        self.request.side_effect = [OK]
+        result = await self.client._upload(self.sample(), server)
+        self.assertTrue(result.success)
+
+    async def select(self, *nodes, previous=None):
+        self.request.side_effect = nodes
+        before = self.request.await_count
+        selected = await self.client._request_upload_server(previous=previous)
+        self.assertEqual(self.request.await_count - before, len(nodes))
+        return selected
+
+    async def test_third_502_on_last_attempt_starts_five_minute_cooldown(self):
+        await self.fail(FIRST)
+        await self.fail(FIRST)
+        self.assertEqual(await self.select(SAME_NODE), FIRST)
+        await self.fail(FIRST)
+        self.clock.return_value = 399
+        self.assertEqual(await self.select(SAME_NODE, NEW_NODE), SECOND)
+        await self.fail(FIRST)  # A late response must not restart the timer.
+        self.clock.return_value = 400
+        self.assertEqual(await self.select(SAME_NODE), FIRST)
+        await self.fail(FIRST)
+        self.assertEqual(await self.select(SAME_NODE), FIRST)
+
+    async def test_success_and_unrelated_errors_break_the_streak(self):
+        for status in (200, 400, 503):
+            with self.subTest(status=status):
+                await self.fail(FIRST)
+                await self.fail(FIRST)
+                if status == 200:
+                    await self.succeed(FIRST)
+                else:
+                    await self.fail(FIRST, status)
+                await self.fail(FIRST)
+                self.assertEqual(await self.select(SAME_NODE), FIRST)
+                await self.succeed(FIRST)
+
+    async def test_chunk_and_finish_failures_count_once_and_retry_avoids_cooling_node(self):
+        with self.assertLogs("bunkr.uploader", level="ERROR"):
+            for replies in ([OK, http_error(502)], [OK, OK, http_error(502)]):
+                self.request.side_effect = replies
+                result = await self.client._upload(self.sample(data=b"abc"), FIRST)
+                self.assertFalse(result.success)
+            self.assertEqual(await self.select(SAME_NODE), FIRST)
+            await self.fail(FIRST)
+            self.client.config.retries = 2
+            third_node = {"success": True, "url": str(THIRD)}
+            self.request.side_effect = [http_error(502), SAME_NODE, third_node, OK]
+            result = await self.client._upload(self.sample(), SECOND)
+        self.assertTrue(result.success)
+        self.assertEqual(self.request.await_args.args[0], THIRD / "upload")
+
+    async def test_fallback_prefers_available_previous_then_earliest_recovery(self):
+        for _ in range(3):
+            await self.fail(FIRST)
+        self.assertEqual(await self.select(NEW_NODE, SAME_NODE, SAME_NODE, previous=SECOND), SECOND)
+        self.clock.return_value += 30
+        for _ in range(3):
+            await self.fail(SECOND)
+        self.assertEqual(await self.select(NEW_NODE, SAME_NODE, NEW_NODE), FIRST)
+        await self.succeed(FIRST)
+        self.assertEqual(await self.select(SAME_NODE), FIRST)
+
+    async def test_parallel_files_share_cooldown_only_within_one_client(self):
+        barrier = asyncio.Barrier(3)
+
+        async def fail_together(*args, **kwargs):
+            await barrier.wait()
+            raise http_error(502)
+
+        self.request.side_effect = fail_together
+        files = [self.sample(f"{i}.jpg") for i in range(3)]
+        with self.assertLogs("bunkr.uploader", level="ERROR"):
+            async with asyncio.timeout(5):
+                results = await asyncio.gather(
+                    *(self.client._upload(file, FIRST) for file in files)
+                )
+        self.assertFalse(any(result.success for result in results))
+        self.assertEqual(await self.select(SAME_NODE, NEW_NODE), SECOND)
+        other = BunkrUploader(self.client.config)
+        self.request.side_effect = [SAME_NODE]
+        self.assertEqual(await other._request_upload_server(), FIRST)
