@@ -15,6 +15,9 @@ def is_bad_gateway(error: BaseException | None) -> bool:
 class BunkrUploaderError(Exception): ...
 
 
+class UploadSyncError(BunkrUploaderError): ...
+
+
 class ChunkUploadError(BunkrUploaderError):
     def __init__(self, file: FileUpload, chunk: Chunk) -> None:
         self.message = f"Failed uploading chunk #{chunk.index + 1}/{chunk.total} of {file.uuid} ('{file.name}')"

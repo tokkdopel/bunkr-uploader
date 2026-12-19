@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
@@ -11,9 +11,34 @@ from aiohttp import ClientError
 if TYPE_CHECKING:
     from bunkr.api import BunkrAPI
     from bunkr.api.responses import ListedUpload
+    from bunkr.api.upload import FileUpload
     from bunkr.uploader import FileUploadResult
 
 logger = logging.getLogger(__name__)
+
+
+def pending_uploads(files: tuple[FileUpload, ...], remote: list[ListedUpload]) -> list[FileUpload]:
+    """Subtract the destination's name/size pairs, preserving local upload order."""
+    local_names = {(f.name, f.size) for f in files}
+    existing = Counter()
+    for entry in remote:
+        name = entry.original or entry.name
+        if name:
+            # Older uploads may have URL-encoded names. Prefer a literal match first.
+            if (name, entry.size) not in local_names:
+                name = unquote(name)
+            existing[name, entry.size] += 1
+
+    pending = []
+    for file in files:
+        # Direct uploads may truncate long filenames, while chunks retain the original.
+        for name in (file.name, file.upload_name):
+            if existing[name, file.size]:
+                existing[name, file.size] -= 1
+                break
+        else:
+            pending.append(file)
+    return pending
 
 
 def missing_uploads(

@@ -7,6 +7,7 @@ from rich.traceback import install
 
 from bunkr import __package_name__, __version__
 from bunkr.api import BunkrAPI
+from bunkr.api.errors import UploadSyncError
 from bunkr.config import Config
 from bunkr.logger import CONSOLE, setup_logger
 from bunkr.uploader import BunkrUploader
@@ -22,7 +23,11 @@ async def _upload(path: Path, recurse: bool, config: Config) -> None:
         logger.debug(f'Uploading "{path}"')
         logger.debug(f"Using params: \n {config.model_dump_json(indent=4)}")
         async with BunkrUploader(config, upload_callback=json_logger) as client:
-            results = await client.upload(path, recurse=recurse)
+            try:
+                results = await client.upload(path, recurse=recurse)
+            except UploadSyncError as exc:
+                logger.error("%s", exc)
+                raise SystemExit(1) from None
             for result in results:
                 info = f"success: {result.result.success}, url: {result.result.files[0].url}"
                 logger.info(f"{result.file.name}: {info}")

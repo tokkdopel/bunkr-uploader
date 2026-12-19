@@ -6,16 +6,16 @@ import datetime  # noqa: TC003
 import logging
 from typing import TYPE_CHECKING, ClassVar, Self
 
-from aiohttp import ClientConnectionError, ClientPayloadError, ClientResponseError
+from aiohttp import ClientConnectionError, ClientError, ClientPayloadError, ClientResponseError
 from pydantic import TypeAdapter
 
 from bunkr import aio, progress
 from bunkr.api import ApiProxy, BunkrAPI
-from bunkr.api.errors import ChunkUploadError, FileUploadError, is_bad_gateway
+from bunkr.api.errors import ChunkUploadError, FileUploadError, UploadSyncError, is_bad_gateway
 from bunkr.api.responses import FileResponse, UploadResponse
 from bunkr.api.upload import Chunk, FileUpload
 from bunkr.logger import UPLOAD_DETAIL, utc_now
-from bunkr.verification import verify_uploads
+from bunkr.verification import pending_uploads, verify_uploads
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -209,11 +209,36 @@ class BunkrUploader(ApiProxy):
 
         return tuple(filter(None, await asyncio.gather(*map(_prepare_upload, files))))
 
+    async def _sync_uploads(
+        self, files: tuple[FileUpload, ...], album_id: str | None
+    ) -> list[FileUpload]:
+        destination = f"album {album_id}" if album_id else "unassigned uploads"
+        for attempt in range(2):
+            try:
+                remote = await self._api.list_uploads(album_id)
+                break
+            except (ClientError, TimeoutError, ValueError) as exc:
+                if attempt:
+                    raise UploadSyncError(
+                        f"Could not read {destination} ({type(exc).__name__}). No files sent."
+                    ) from exc
+                await asyncio.sleep(self.config.delay)
+
+        files_to_upload = pending_uploads(files, remote)
+        logger.info(
+            "Sync %s | Skipped: %d | To upload: %d",
+            destination,
+            len(files) - len(files_to_upload),
+            len(files_to_upload),
+        )
+        return files_to_upload
+
     async def upload(
         self, path: Path, *, recurse: bool = False, album: str | None = None
     ) -> list[FileUploadResult]:
-        files_to_upload = await self._prepare_uploads(path, recurse=recurse)
-        if not files_to_upload:
+        """Send only missing files and return results for attempted uploads."""
+        files = await self._prepare_uploads(path, recurse=recurse)
+        if not files:
             logger.error("No files left to upload")
             return []
 
@@ -223,8 +248,11 @@ class BunkrUploader(ApiProxy):
             album_id = str(await self._get_album_id(album))
             logger.debug(f"album id: '{album_id}'")
 
-        tasks: list[asyncio.Task[FileUploadResult]] = []
+        files_to_upload = await self._sync_uploads(files, album_id)
+        if not files_to_upload:
+            return []
 
+        tasks: list[asyncio.Task[FileUploadResult]] = []
         with progress.new_progress():
             async with asyncio.TaskGroup() as tg:
                 for file in files_to_upload:
@@ -265,8 +293,15 @@ def _get_files(path: Path, *, recurse: bool) -> list[Path]:
     else:
         files_to_upload = path.iterdir()
 
+    def is_log(file: Path) -> bool:
+        name = file.name.casefold()
+        return name == "uploaded_bunkr.log" or (
+            file.parent.name.casefold() == "bunkr_uploader_logs"
+            and name.endswith((".log", ".results.jsonl"))
+        )
+
     return sorted(
-        (f for f in files_to_upload if f.name.casefold() != "uploaded_bunkr.log" and f.is_file()),
+        (f for f in files_to_upload if not is_log(f) and f.is_file()),
         key=lambda p: p.as_posix().casefold(),
     )
 

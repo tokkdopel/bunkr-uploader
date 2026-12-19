@@ -88,6 +88,7 @@ class FailoverTests(unittest.IsolatedAsyncioTestCase):
                 with (
                     patch.object(BunkrUploader, "_prepare_uploads", return_value=tuple(files)),
                     patch.object(BunkrAPI, "check", return_value=info),
+                    patch.object(BunkrAPI, "list_uploads", return_value=[]),
                     patch.object(BunkrAPI, "_request_json", new=request),
                     self.assertLogs("bunkr.uploader", level="ERROR"),
                 ):
