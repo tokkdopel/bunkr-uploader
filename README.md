@@ -1,34 +1,78 @@
 # Bunkr Uploader
 
-[![PyPI - Version](https://img.shields.io/pypi/v/bunkr)](https://pypi.org/project/bunkr/)
-[![PyPI - Python Version](https://img.shields.io/pypi/pyversions/bunkr?style=flat)](https://pypi.org/project/bunkr/)
-[![linting - Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/NTFSvolume/bunkr/actions/workflows/ruff.yml)
-[![GitHub License](https://img.shields.io/github/license/NTFSvolume/bunkr)](https://github.com/NTFSvolume/bunkr/blob/master/LICENSE)
+Upload files and folders to Bunkr from the command line. Run the same command
+again to send only the files missing from your destination.
 
-## Supports
+## Features
 
-- Bunkr accounts
-- Parallel uploads
-- Retries
-- Progress bars
-- One-way sync from the local folder to the selected album
-- Automatic upload verification
+- Upload a single file, a folder, or a folder and all its subfolders.
+- Create an album by name or add files to an existing one.
+- Upload files in parallel and split large files into chunks automatically.
+- Set separate attempt limits for files and chunks.
+- Request another server after an HTTP 502 error and restart the affected file.
+- Track each upload with a progress bar, server address, and final file link.
+- Skip files already in the destination without relying on local logs.
+- Verify new uploads against the destination and save per-file results in JSONL.
 
 <div align="center">
 
-![Preview1](https://raw.githubusercontent.com/NTFSvolume/bunkrr-uploader/refs/heads/master/assets/preview1.png)
+![Server addresses and progress bars for active uploads](assets/preview1.png)
 
-![Preview2](https://raw.githubusercontent.com/NTFSvolume/bunkrr-uploader/refs/heads/master/assets/preview2.png)
+![Completed uploads and file links](assets/preview2.png)
 
 </div>
 
-### One-way sync
+## Installation
 
-Run the same command again to resume an interrupted batch or add files to an album.
+You need Python 3.11 or later, pip, and Git. Install this fork directly from GitHub.
 
 ```shell
-bunkr upload -n "My album" -c 2 "path/to/folder"
+python -m pip install "git+https://github.com/tokkdopel/bunkr.git@master"
+bunkr upload --help
 ```
+
+## Updating
+
+Use the same Python environment you used for installation. This command
+reinstalls the latest code from `master` and its dependencies, even when
+the package version is unchanged.
+
+```shell
+python -m pip install --upgrade --force-reinstall "git+https://github.com/tokkdopel/bunkr.git@master"
+```
+
+## Usage
+
+In Windows Command Prompt (CMD), set your Bunkr API token once per session.
+Replace `YOUR_TOKEN` with your own token.
+
+```bat
+set "BUNKR_TOKEN=YOUR_TOKEN"
+```
+
+**Upload a single file** without assigning it to an album.
+
+```bat
+bunkr upload "D:\Photos\sunset.jpg"
+```
+
+**Upload a folder** to an album. Bunkr Uploader creates the album if it
+doesn't exist. By default, it reads only files directly inside the folder.
+
+```bat
+bunkr upload -n "Summer trip" "D:\Photos\Summer trip"
+```
+
+**Include subfolders** in the same album with `--recurse`. This example runs
+two uploads at a time and waits three seconds between failed attempts.
+
+```bat
+bunkr upload -n "Summer trip" --recurse -c 2 --retries 5 --chunk-retries 5 --delay 3 "D:\Photos\Summer trip"
+```
+
+## One-way sync
+
+Run the same command again to resume an interrupted batch or add files to an album.
 
 Before sending any files, the uploader reads the destination's file list. With
 `-n` it checks only that album. Without `-n` it checks only files without an album.
@@ -45,7 +89,7 @@ If all files are present, the command succeeds without contacting an upload node
 Sync never downloads, deletes, moves or replaces remote files. Removing a local
 file leaves the remote copy intact. An interrupted file starts over on the next run.
 
-### Upload verification
+## Upload verification
 
 After the batch, the CLI checks the files accepted during this run. The per-file
 log lines and JSONL records report the actual upload responses. The final summary
@@ -58,31 +102,29 @@ If files are missing or the listing fails, the CLI reads the destination again a
 one second. It lists missing filenames or reports an incomplete check and exits
 with status 1 if a problem remains. It never resends or moves files during verification.
 
-Directory uploads ignore `uploaded_bunkr.log` and the uploader's own logs in
-`bunkr_uploader_logs`.
+The uploader writes logs and `*.results.jsonl` files to `bunkr_uploader_logs`
+in the current working directory. Folder uploads skip these files and
+`uploaded_bunkr.log`. Keep debug logs private because they can contain your API token.
 
-### Command reference
+## Command reference
 
-```shell
-Usage: bunkr upload --token STR [OPTIONS] PATH
+`bunkr upload [OPTIONS] PATH` accepts a file or directory. Run
+`bunkr upload --help` for the full command help.
 
-Upload a file or files to bunkr
+| Option | Description | Default |
+| --- | --- | --- |
+| `-t`, `--token` | Bunkr API token | `BUNKR_TOKEN` environment variable |
+| `-n`, `--album` | Album name | No album |
+| `--recurse` | Include files in subfolders | Off |
+| `-c`, `--concurrent-uploads` | Number of parallel uploads (1–50) | 2 |
+| `--chunk-size` | Size of each chunk for large files | Server maximum |
+| `-R`, `--retries` | Maximum attempts per file, including the first | 3 |
+| `--chunk-retries` | Maximum attempts per chunk, including the first | 2 |
+| `--delay` | Seconds to wait before retrying | 1 |
 
-╭─ Arguments ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ *  PATH  File or directory to look for files in to upload [required]                                                                               │
-╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-╭─ Parameters ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│    --recurse                Read files in PATH recursely [default: False]                                                                          │
-│ *  --token -t               API token for your account so that you can upload to a specific account/folder. You can also set the BUNKR_TOKEN       │
-│                             environment variable for this [env var: BUNKR_TOKEN] [required]                                                        │
-│    --album -n               Name to use for album. If an album with this name already exists, add the files to that album                          │
-│    --concurrent-uploads -c  Maximum parallel uploads to do at once [default: 2]                                                                    │
-│    --chunk-size             Size of chunks to use for uploads. 0 or None will use the server's maximum chunk size                                  │
-│    --public --no-public     Make all uploaded files public [default: True]                                                                         │
-│    --retries -R             Maximum upload attempts per file, including the first [default: 3]                                                     │
-│    --chunk-retries          How many times to retry a failed chunk upload [default: 2]                                                             │
-│    --delay                  How many seconds to wait in between failed upload attempts [default: 1.0]  
-```
+The CLI accepts `--public` and `--no-public`, but currently
+creates public albums regardless of that setting. Check the album's visibility
+in your Bunkr dashboard before uploading.
 
 ## TODO
 
@@ -99,4 +141,15 @@ Upload a file or files to bunkr
 - [ ] Add github runners for tests
 - [X] Recursive directory upload support
 
-Original code by [alexmi256](https://github.com/alexmi256/bunkrr-uploader)
+## Acknowledgments
+
+This project is a fork of [NTFSvolume/bunkr](https://github.com/NTFSvolume/bunkr),
+based on the original work by [alexmi256](https://github.com/alexmi256/bunkrr-uploader).
+
+Thanks to [Rob (@rob-oppen)](https://github.com/rob-oppen) for
+[bunkr-uploader](https://github.com/rob-oppen/bunkr-uploader), which inspired
+the remote album checks used for one-way sync and upload verification.
+
+## License
+
+[MIT](LICENSE)
