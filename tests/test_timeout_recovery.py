@@ -6,13 +6,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientResponseError, ClientSession, ClientTimeout, web
 from aiohttp.test_utils import TestServer
 from pydantic import ByteSize
 
 from bunkr.api import BunkrAPI
-from bunkr.api.errors import UploadSyncError
-from bunkr.api.responses import NodeResponse
+from bunkr.api.errors import FileUploadError, UploadSyncError
+from bunkr.api.responses import FileResponse, ListedUpload, NodeResponse, UploadResponse
 from bunkr.config import Config
 from bunkr.uploader import BunkrUploader
 
@@ -105,10 +105,11 @@ class TimeoutRecoveryTests(unittest.IsolatedAsyncioTestCase):
         def reply(name):
             if status != 200:
                 return web.Response(status=status)
+            slug = "s7" if name == self.path.name else "s8"
             return web.json_response(
                 {
                     "success": True,
-                    "files": [{"name": name, "url": "https://example.test/f/s7"}],
+                    "files": [{"name": name, "url": f"https://example.test/f/{slug}"}],
                 }
             )
 
@@ -135,6 +136,117 @@ class TimeoutRecoveryTests(unittest.IsolatedAsyncioTestCase):
         node = NodeResponse(url=str(server.make_url("/api/")))
         self.node.side_effect = [self.node.return_value] * count + [node] * count
         return node
+
+    async def test_batch_defers_two_files_after_three_gateway_failures(self):
+        # 38 local files, one duplicate. The fourth and fifth selections each
+        # exhaust three node lookups before another worker gets a healthy node.
+        for i in range(37):
+            (self.folder / f"{i:02}.jpg").write_bytes(i.to_bytes(3, "little"))
+        self.path.write_bytes(bytes(3))
+        self.config.retries = 5
+        failing = self.node.return_value
+        healthy = NodeResponse(url="https://healthy.example/api/")
+        self.node.side_effect = [failing] * 9 + [healthy] * 37
+        stored = []
+        rejected = []
+        reads = []
+
+        async def send(file, server):
+            if server == failing.url:
+                rejected.append(file.name)
+                raise FileUploadError(file) from ClientResponseError(None, (), status=502)
+            index = len(stored) + 1
+            stored.append(ListedUpload(**self.entry(index, original=file.name)))
+            response = FileResponse(name=file.name, url=f"https://example.test/f/s{index}")
+            return UploadResponse(files=[response])
+
+        async def listing(album_id):
+            reads.append(len(stored))
+            return stored.copy()
+
+        with (
+            patch.object(BunkrUploader, "_direct_upload", side_effect=send),
+            patch.object(BunkrAPI, "list_uploads", side_effect=listing),
+            patch("bunkr.uploader._GATEWAY_VISIBILITY_DELAYS", (0, 0, 0, 0)),
+            patch("bunkr.uploader._RECHECK_DELAY", 0),
+            self.assertLogs("bunkr", "INFO") as logs,
+        ):
+            results = await self.client.upload(self.folder)
+            self.assertTrue(await self.client.verify(results))
+            self.assertEqual(await self.client.upload(self.folder), [])
+
+        self.assertEqual(len(rejected), 3)
+        self.assertEqual(len(self.saved), 37)
+        self.assertEqual(len({row.original for row in stored}), 37)
+        self.assertEqual([r.file.name for r in results], [f"{i:02}.jpg" for i in range(37)])
+        self.assertEqual(self.node.await_count, 46)
+        self.assertEqual(reads, [0] + [32] * 6 + [34, 36, 37, 37])
+        output = "\n".join(logs.output)
+        self.assertEqual(output.count("Deferring "), 2)
+        self.assertEqual(output.count("Pending confirmation:"), 3)
+        self.assertIn("Checking destination for 3 pending upload(s)", output)
+        self.assertIn("Present: 37/37", output)
+
+    async def test_deferred_file_keeps_first_attempt_and_does_not_block_queue(self):
+        healthy = await self.alternative()
+        cooling = self.node.return_value
+        for _ in range(3):
+            self.client._record_failure(cooling.url, "HTTP 502")
+        self.config.retries = 1
+        (self.folder / "z.jpg").write_bytes(b"xyz")
+        self.node.side_effect = [cooling] * 3 + [healthy, healthy]
+        first = self.entry(8, original="z.jpg")
+        self.pages = [[], [first], [first, self.entry()]]
+        with self.assertLogs("bunkr", "INFO") as logs:
+            results = await self.client.upload(self.folder)
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.replays, ["z.jpg", self.path.name])
+        self.assertEqual([r.file.name for r in results], [self.path.name, "z.jpg"])
+        self.assertEqual(len(self.saved), 2)
+        self.assertNotIn("Checking destination for", "\n".join(logs.output))
+        self.assertEqual(self.node.await_count, 5)
+        self.assertTrue(await self.client.verify(results))
+
+    async def test_no_healthy_server_in_either_round_leaves_file_pending(self):
+        cooling = self.node.return_value
+        for _ in range(3):
+            self.client._record_failure(cooling.url, "Timeout")
+        self.pages = [[]]
+        with self.assertRaisesRegex(UploadSyncError, "Still deferred"):
+            await self.client.upload(self.folder)
+        self.assertEqual(self.node.await_count, 6)
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.saved, [])
+        self.assertEqual(len(self.reads), 1)
+
+    async def test_deferred_file_appearing_in_album_is_not_sent_or_claimed(self):
+        healthy = await self.alternative()
+        cooling = self.node.return_value
+        for _ in range(3):
+            self.client._record_failure(cooling.url, "HTTP 502")
+        self.node.side_effect = [cooling] * 3 + [healthy]
+        self.pages = [[], [self.entry()]]
+        with self.assertRaisesRegex(UploadSyncError, "Still deferred"):
+            await self.client.upload(self.folder)
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.replays, [])
+        self.assertEqual(self.saved, [])
+
+    async def test_deferred_chunked_file_gets_one_round_then_confirmation(self):
+        healthy = await self.alternative(status=502)
+        cooling = self.node.return_value
+        for _ in range(3):
+            self.client._record_failure(cooling.url, "HTTP 502")
+        self.node.side_effect = [cooling] * 3 + [healthy]
+        self.path.write_bytes(b"abcdef")
+        row = self.entry(size=6)
+        self.pages = [[], [], [row], [row]]
+        results = await self.client.upload(self.folder)
+        self.assertTrue(await self.client.verify(results))
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.replays, [0, 1, "finish"])
+        self.assertEqual(self.saved, results)
+        self.assertEqual(self.node.await_count, 4)
 
     async def test_second_round_on_alternative_node_records_one_result(self):
         await self.alternative()
@@ -567,6 +679,9 @@ class TimeoutRecoveryTests(unittest.IsolatedAsyncioTestCase):
             for data in (b"abc", b"abcdef"):
                 for visible in (True, False):
                     with self.subTest(status=status, size=len(data), visible=visible):
+                        # Independent writes must not inherit another subtest's cooldown.
+                        self.client = BunkrUploader(self.config, upload_callback=self.saved.append)
+                        self.addAsyncCleanup(self.client._api.aclose)
                         self.path.write_bytes(data)
                         self.status = status
                         self.posts.clear()

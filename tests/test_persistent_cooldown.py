@@ -53,19 +53,23 @@ class PersistentCooldownTests(unittest.IsolatedAsyncioTestCase):
         with patch("bunkr.cooldown.time", return_value=start - 1):
             self.assertEqual(await self.select(self.client(), FIRST), FIRST)
 
-    async def test_fallback_success_clears_only_that_server(self):
-        for server in (FIRST, SECOND):
-            for _ in range(3):
-                self.failing._record_failure(server, "Timeout")
+    async def test_late_success_does_not_clear_active_cooldown(self):
         client = self.client()
-        self.assertEqual(await self.select(client, FIRST, FIRST, FIRST), FIRST)
+
+        async def late_success(*args):
+            for _ in range(3):
+                client._record_failure(FIRST, "Timeout")
+            return UploadResponse(files=[])
+
         info = SimpleNamespace(chunkSize=SimpleNamespace(max=32))
         with (
             patch.object(BunkrAPI, "check", return_value=info),
-            patch.object(BunkrUploader, "_direct_upload", return_value=UploadResponse(files=[])),
+            patch.object(BunkrUploader, "_direct_upload", side_effect=late_success),
         ):
-            await client._upload(FileUpload.create(self.root / "photo.jpg", 3), FIRST)
-        self.assertEqual(await self.select(self.client(), SECOND, FIRST), FIRST)
+            result = await client._upload(FileUpload.create(self.root / "photo.jpg", 3), FIRST)
+        self.assertTrue(result.success)
+        self.assertIsNone(await self.select(client, FIRST, FIRST, FIRST))
+        self.assertEqual(await self.select(self.client(), FIRST, SECOND), SECOND)
         self.assertEqual(len(list(self.directory.iterdir())), 1)
 
     async def test_unwritable_cache_still_uses_memory(self):

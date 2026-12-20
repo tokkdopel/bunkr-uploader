@@ -256,7 +256,7 @@ class CooldownTests(unittest.IsolatedAsyncioTestCase):
         await self.fail(FIRST)
         self.clock.return_value = 399
         self.assertEqual(await self.select(SAME_NODE, NEW_NODE), SECOND)
-        await self.fail(FIRST)  # A late response must not restart the timer.
+        self.client._record_failure(FIRST, "HTTP 502")  # Late response, same timer.
         self.clock.return_value = 400
         self.assertEqual(await self.select(SAME_NODE), FIRST)
         await self.fail(FIRST)
@@ -293,15 +293,15 @@ class CooldownTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.success)
         self.assertEqual(self.request.await_args.args[0], THIRD / "upload")
 
-    async def test_fallback_prefers_available_previous_then_earliest_recovery(self):
+    async def test_fallback_only_uses_previous_if_still_available(self):
         for _ in range(3):
             await self.fail(FIRST)
         self.assertEqual(await self.select(NEW_NODE, SAME_NODE, SAME_NODE, previous=SECOND), SECOND)
         self.clock.return_value += 30
         for _ in range(3):
             await self.fail(SECOND)
-        self.assertEqual(await self.select(NEW_NODE, SAME_NODE, NEW_NODE), FIRST)
-        await self.succeed(FIRST)
+        self.assertIsNone(await self.select(NEW_NODE, SAME_NODE, NEW_NODE))
+        self.clock.return_value = 400
         self.assertEqual(await self.select(SAME_NODE), FIRST)
 
     async def test_parallel_files_share_cooldown_only_within_one_client(self):

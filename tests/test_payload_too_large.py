@@ -183,6 +183,32 @@ class PayloadTooLargeTests(unittest.IsolatedAsyncioTestCase):
         self.check_restart(self.requests[3:], data, 4, self.second)
         self.node.assert_awaited_once()
 
+    async def test_no_available_node_during_chunk_restart_defers_with_reduced_size(self):
+        data = bytes(range(19))
+        path = self.folder / "sample.jpg"
+        path.write_bytes(data)
+        file = FileUpload.create(path)
+        for _ in range(3):
+            self.client._record_failure(self.second, "Timeout")
+        self.statuses = {1: 413, 3: 502}
+        third = await self.server()
+        self.node.side_effect = [
+            NodeResponse(url=str(s))
+            for s in (self.first, self.second, self.second, self.second, third)
+        ]
+        with (
+            patch.object(BunkrUploader, "_prepare_uploads", return_value=(file,)),
+            patch.object(BunkrUploader, "_get_album_id", return_value=42),
+            patch.object(BunkrAPI, "list_uploads", return_value=[]),
+            self.assertLogs("bunkr", "INFO") as logs,
+        ):
+            results = await self.client.upload(path, album="Photos")
+        self.assertTrue(results[0].result.success)
+        self.assertIn("Deferring sample.jpg", "\n".join(logs.output))
+        self.assertEqual([r["server"] for r in self.requests[:3]], [self.first] * 3)
+        self.assertNotEqual(self.requests[2]["uuid"], self.requests[3]["uuid"])
+        self.check_restart(self.requests[3:], data, 4, third)
+
     async def test_exhaustion_never_retries_an_identical_chunk_or_starts_cooldown(self):
         self.statuses = {1: 413, 2: 413, 3: 413}
         with self.assertLogs("bunkr.uploader", "ERROR"):

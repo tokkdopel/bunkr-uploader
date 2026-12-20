@@ -90,17 +90,22 @@ def log_results(results: list[FileUploadResult]) -> None:
 
 
 @dataclasses.dataclass(slots=True)
-class _PendingWrite:
+class _PendingUpload:
     file: FileUpload
-    gateway: bool
-    server: URL
-    attempts: int
-    chunk_size: int | None
+    # Only a possibly committed write has a server to reconcile and avoid.
+    server: URL | None = None
+    attempts: int = 0
+    chunk_size: int | None = None
+    gateway: bool = False
     unsafe: bool = False
     problem: str | None = None
 
+    @property
+    def deferred(self) -> bool:
+        return self.server is None
 
-_Outcome = FileUploadResult | _PendingWrite | None
+
+_Outcome = FileUploadResult | _PendingUpload | None
 
 
 @dataclasses.dataclass(slots=True)
@@ -187,7 +192,7 @@ class BunkrUploader(ApiProxy):
         self._failures.pop(server, None)
         self._cooldowns[server] = now + cooldown.COOLDOWN_SECONDS
         if self.cooldown_dir is not None:
-            cooldown.update(self.cooldown_dir, server, active=True)
+            cooldown.start(self.cooldown_dir, server)
         logger.debug(
             "%s: cooling down %s for %d seconds", reason, server, cooldown.COOLDOWN_SECONDS
         )
@@ -219,7 +224,7 @@ class BunkrUploader(ApiProxy):
     def _apply_listing(
         self,
         outcomes: list[_Outcome],
-        pending: dict[int, _PendingWrite],
+        pending: dict[int, _PendingUpload],
         remote: list[ListedUpload],
     ) -> None:
         unnamed = {row.size for row in remote if not (row.original or row.name)}
@@ -228,6 +233,11 @@ class BunkrUploader(ApiProxy):
                 row.id in self._initial_ids and matches_upload(item.file, row) for row in remote
             ):
                 item.unsafe = True
+            if item.deferred:
+                # A file that was never sent cannot claim another writer's upload.
+                if any(matches_upload(item.file, row) for row in remote):
+                    item.unsafe = True
+                continue
             try:
                 response = self._match_write(item.file, remote)
             except UploadSyncError as exc:
@@ -241,7 +251,7 @@ class BunkrUploader(ApiProxy):
             del pending[index]
 
     async def _check_pending(
-        self, outcomes: list[_Outcome], pending: dict[int, _PendingWrite], album_id: str | None
+        self, outcomes: list[_Outcome], pending: dict[int, _PendingUpload], album_id: str | None
     ) -> None:
         """Share one paginated listing per check across all uncertain writes."""
         logger.info("Checking destination for %d pending upload(s).", len(pending))
@@ -279,9 +289,9 @@ class BunkrUploader(ApiProxy):
             round_number += 1
 
     async def _second_round(
-        self, outcomes: list[_Outcome], pending: dict[int, _PendingWrite], album_id: str | None
-    ) -> dict[int, _PendingWrite]:
-        """Retry each eligible file at most once, on a different available node."""
+        self, outcomes: list[_Outcome], pending: dict[int, _PendingUpload], album_id: str | None
+    ) -> dict[int, _PendingUpload]:
+        """Start deferred files and retry uncertain writes on a different node."""
         # An empty listing cannot distinguish two files with overlapping names.
         owners = Counter(
             (name, item.file.size)
@@ -294,14 +304,17 @@ class BunkrUploader(ApiProxy):
             for i, item in pending.items()
             if not item.unsafe
             and item.attempts < self.config.retries
-            and all(
-                owners[unquote(n), item.file.size] == 1
-                for n in {item.file.name, item.file.upload_name}
+            and (
+                item.deferred
+                or all(
+                    owners[unquote(n), item.file.size] == 1
+                    for n in {item.file.name, item.file.upload_name}
+                )
             )
         ]
         width = self.config.concurrent_uploads
         uncertain = {}
-        waited = False
+        waited = all(item.deferred for item in pending.values())
         for start in range(0, len(eligible), width):
             servers = {}
             for index in eligible[start : start + width]:
@@ -315,7 +328,9 @@ class BunkrUploader(ApiProxy):
                 except (ClientError, TimeoutError, RuntimeError, ValueError):
                     logger.warning("No alternative upload server available for %s.", item.file.name)
                     continue
-                if server.origin() != item.server.origin() and server not in self._cooldowns:
+                if server is not None and (
+                    item.server is None or server.origin() != item.server.origin()
+                ):
                     servers[index] = server
             if not servers:
                 continue
@@ -357,16 +372,26 @@ class BunkrUploader(ApiProxy):
                 result = task.result()
                 if result is not None:
                     outcomes[index] = result
-                if isinstance(result, _PendingWrite):
+                if isinstance(result, _PendingUpload) and not result.deferred:
                     uncertain[index] = result
         return uncertain
 
     async def _recover_pending(self, outcomes: list[_Outcome], album_id: str | None) -> None:
-        pending = {i: item for i, item in enumerate(outcomes) if isinstance(item, _PendingWrite)}
-        if not pending:
-            return
-        async with asyncio.timeout(_RECOVERY_TIMEOUT):
-            await self._check_pending(outcomes, pending, album_id)
+        pending = {
+            i: item
+            for i, item in enumerate(outcomes)
+            if isinstance(item, _PendingUpload) and not item.deferred
+        }
+        if pending:
+            async with asyncio.timeout(_RECOVERY_TIMEOUT):
+                await self._check_pending(outcomes, pending, album_id)
+        pending.update(
+            {
+                i: item
+                for i, item in enumerate(outcomes)
+                if isinstance(item, _PendingUpload) and item.deferred
+            }
+        )
         # A retry needs the baseline captured by the initial destination sync.
         if pending and self._pending_names and not self._nodes_offline and not self._sync_error:
             uncertain = await self._second_round(outcomes, pending, album_id)
@@ -374,11 +399,14 @@ class BunkrUploader(ApiProxy):
                 async with asyncio.timeout(_RECOVERY_TIMEOUT):
                     await self._check_pending(outcomes, uncertain, album_id)
 
-        problems = [
-            item.problem or f"Could not confirm {item.file.name}."
-            for item in outcomes
-            if isinstance(item, _PendingWrite)
-        ]
+        problems = []
+        for item in outcomes:
+            if not isinstance(item, _PendingUpload):
+                continue
+            if item.deferred:
+                problems.append(f"Still deferred: {item.file.name}.")
+            else:
+                problems.append(item.problem or f"Could not confirm {item.file.name}.")
         if problems:
             for problem in problems[1:]:
                 logger.warning("%s", problem)
@@ -387,20 +415,25 @@ class BunkrUploader(ApiProxy):
             )
 
     async def _upload(
-        self, upload: FileUpload, server: URL, *, previous: _PendingWrite | None = None
-    ) -> UploadResponse | _PendingWrite:
+        self, upload: FileUpload, server: URL, *, previous: _PendingUpload | None = None
+    ) -> UploadResponse | _PendingUpload:
         """Track one outcome per file attempt, including chunked uploads."""
         info = await self._api.check()
         limit = min(self._api.chunk_size or info.chunkSize.max, info.chunkSize.max)
         chunk_size = limit if upload.size > info.chunkSize.max else None
         reduced_on = None
         start = previous.attempts if previous else 0
-        stop = min(start + 1, self.config.retries) if previous else self.config.retries
-        if previous:
+        stop = min(start + 1, self.config.retries) if start else self.config.retries
+        if previous and start:
             upload.uuid = str(uuid4())
             if previous.chunk_size is not None:
                 chunk_size = min(previous.chunk_size, limit)
         for attempt in range(start, stop):
+            # Another worker can start a cooldown while this file is waiting.
+            if server is None or self._is_cooling(server):
+                if previous is not None and not previous.deferred:
+                    return previous
+                return _PendingUpload(upload, attempts=attempt, chunk_size=chunk_size)
             try:
                 if chunk_size is None:
                     result = await self._direct_upload(upload, server)
@@ -428,8 +461,8 @@ class BunkrUploader(ApiProxy):
                     logger.warning(
                         "Pending confirmation: %s (%s, %s).", upload.name, detail, server.host
                     )
-                    return _PendingWrite(
-                        upload, status in (502, 503), server, attempt + 1, chunk_size
+                    return _PendingUpload(
+                        upload, server, attempt + 1, chunk_size, gateway=status in (502, 503)
                     )
                 if attempt < stop - 1:
                     logger.error(
@@ -472,9 +505,8 @@ class BunkrUploader(ApiProxy):
                     server.host,
                 )
             else:
+                # A late success must not cancel a cooldown started in parallel.
                 self._failures.pop(server, None)
-                if self._cooldowns.pop(server, None) is not None and self.cooldown_dir is not None:
-                    cooldown.update(self.cooldown_dir, server, active=False)
                 return result
 
         return _failed_upload(upload)
@@ -528,10 +560,22 @@ class BunkrUploader(ApiProxy):
         finally:
             self._nodes_ready.set()
 
+    def _is_cooling(self, server: URL) -> bool:
+        now = monotonic()
+        if server not in self._cooldowns and self.cooldown_dir is not None:
+            remaining = cooldown.remaining(self.cooldown_dir, server)
+            if remaining:
+                self._cooldowns[server] = now + remaining
+                logger.debug("Restored cooldown for %s (%d seconds left)", server.host, remaining)
+        if self._cooldowns.get(server, 0) > now:
+            return True
+        self._cooldowns.pop(server, None)
+        return False
+
     async def _request_upload_server(
         self, *, previous: URL | None = None, reason: str = "HTTP 502", quiet: bool = False
-    ) -> URL:
-        candidates = []
+    ) -> URL | None:
+        previous_available = False
         for attempt in range(1, _NODE_ATTEMPTS + 1):
             try:
                 node_response = await self._lookup_node()
@@ -559,24 +603,15 @@ class BunkrUploader(ApiProxy):
                 raise RuntimeError("Unable to get server to upload")
 
             server = node_response.url.with_path("/api/")
-            if self.cooldown_dir is not None and server not in self._cooldowns:
-                remaining = cooldown.remaining(self.cooldown_dir, server)
-                if remaining:
-                    self._cooldowns[server] = monotonic() + remaining
-                    logger.debug(
-                        "Restored cooldown for %s (%d seconds left)", server.host, remaining
-                    )
-            if self._cooldowns.get(server, 0) <= monotonic():
-                self._cooldowns.pop(server, None)
-                if server != previous:
-                    break
-            candidates.append(server)
+            if self._is_cooling(server):
+                continue
+            if server != previous:
+                break
+            previous_available = True
         else:
-            # Prefer the previous node over a cooling node. If all are cooling,
-            # try the first one due back instead of blocking the entire queue.
-            server = min(candidates, key=lambda url: self._cooldowns.get(url, 0))
-            if server in self._cooldowns:
-                logger.debug("No server outside cooldown available. Trying %s", server)
+            if not previous_available or previous is None or self._is_cooling(previous):
+                return None
+            server = previous
 
         if quiet:
             return server
@@ -747,13 +782,18 @@ class BunkrUploader(ApiProxy):
         upload: FileUpload,
         album_id: str | None,
         *,
-        previous: _PendingWrite | None = None,
+        previous: _PendingUpload | None = None,
         server: URL | None = None,
     ) -> _Outcome:
         upload.album_id = album_id
         try:
             if server is None:
                 server = await self._request_upload_server()
+                if server is None:
+                    logger.warning(
+                        "Deferring %s: all offered servers are on cooldown.", upload.name
+                    )
+                    return _PendingUpload(upload)
             logger.info("server = %r", server)
             if previous is None:
                 response = await self._upload(upload, server)
@@ -770,9 +810,11 @@ class BunkrUploader(ApiProxy):
         finally:
             self._sem.release()
 
-        if isinstance(response, _PendingWrite):
+        if isinstance(response, _PendingUpload):
+            if response.deferred:
+                logger.warning("Deferring %s: all offered servers are on cooldown.", upload.name)
             return response
-        if previous is not None and not response.success:
+        if previous is not None and not previous.deferred and not response.success:
             # A rejected retry says nothing about the original uncertain write.
             return previous
         result = FileUploadResult(upload, response)

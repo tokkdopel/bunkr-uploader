@@ -129,8 +129,8 @@ the second round and refreshes the destination before each group of parallel
 uploads. Files that have appeared in the meantime are confirmed without
 another upload.
 
-Each eligible file gets at most one more upload attempt within `--retries`.
-With `--retries 1` there is no second round. The uploader skips the retry if
+Each uncertain write gets at most one more upload attempt within `--retries`.
+With `--retries 1`, files already attempted are never resent. The uploader skips the retry if
 the match is ambiguous, the listing is unavailable or incomplete, or no
 alternative server is available. If the second response is lost, the uploader
 checks the destination again and stops there.
@@ -144,8 +144,18 @@ the destination to settle before running the same command again.
 
 Three consecutive HTTP 502 failures or three consecutive timeouts on one
 server start a five-minute cooldown. The CLI remembers the remaining time
-across runs, even from a different working directory. During normal uploads
-it can still use a cooling server as a last resort.
+across runs, even from a different working directory. Uploads already in
+progress can finish without ending the cooldown early.
+
+If all three server lookups return servers on cooldown, the uploader defers
+that file and continues with the queue. Lookups do not count as upload
+attempts. During the second round, the uploader requests a server again
+and rechecks the destination before sending. A file that has never been
+sent still gets its first attempt even with `--retries 1`.
+
+If no server is available in the second round, the file stays pending. The
+command reports the pending files and exits with status 1. Run the same
+command again later to sync and resume.
 
 On Windows the CLI stores empty marker files in
 `%LOCALAPPDATA%\bunkr\cooldowns`. Other systems use

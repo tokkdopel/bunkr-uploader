@@ -42,13 +42,10 @@ def remaining(directory: Path, server: URL) -> float:
     return COOLDOWN_SECONDS - age if 0 <= age < COOLDOWN_SECONDS else 0
 
 
-def update(directory: Path, server: URL, *, active: bool) -> None:
+def start(directory: Path, server: URL) -> None:
     marker = _marker(directory, server)
     try:
-        if active:
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            marker.touch(mode=0o600)
-        else:
-            marker.unlink(missing_ok=True)
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        marker.touch(mode=0o600)
     except OSError:
         logger.debug("Could not update node cooldown cache")
