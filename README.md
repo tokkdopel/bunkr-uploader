@@ -79,10 +79,16 @@ Before sending any files, the uploader reads the destination's file list. With
 It never uses a local log to decide what to skip. If the listing fails twice, the
 command exits with status 1 before sending any files.
 
-A match requires the same filename and size in bytes. Each remote entry counts
-once, even when using `--recurse`. The uploader recognizes older URL-encoded
-filenames. It does not compare file contents, so a change that preserves both
-the filename and the size can go undetected.
+A remote match requires the same filename and size in bytes. Each remote entry
+counts once, even when using `--recurse`. The uploader recognizes older URL-encoded
+filenames. It does not download remote files to compare their contents, so a
+change that preserves both the filename and the size can go undetected.
+
+When local files share a size and at least one is pending, the uploader compares
+their SHA-256 hashes. It uploads the first copy in scan order, even if the others
+have different names or are in subfolders. If any copy already matches the
+destination, the uploader skips the whole group. The `Local duplicates` count
+appears only when it is nonzero and is included in `Skipped`.
 
 The sync summary shows how many files were skipped and how many will be sent.
 If all files are present, the command succeeds without contacting an upload node.

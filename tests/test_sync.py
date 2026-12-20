@@ -1,3 +1,4 @@
+import hashlib
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -13,7 +14,7 @@ from bunkr.api.responses import FileResponse, ListedUpload, UploadResponse
 from bunkr.api.upload import FileUpload
 from bunkr.config import Config
 from bunkr.uploader import BunkrUploader
-from bunkr.verification import pending_uploads
+from bunkr.verification import deduplicate_uploads, pending_uploads
 
 
 def entry(index, name, size=12, album=42):
@@ -25,7 +26,12 @@ class SyncTests(unittest.IsolatedAsyncioTestCase):
         self.config = Config(token="test", album="Photos", delay=0)
         self.saved = []
         self.client = BunkrUploader(self.config, upload_callback=self.saved.append)
-        self.files = [FileUpload.create(Path(f"photo {i}.jpg"), 12) for i in range(3)]
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.files = []
+        for i in range(3):
+            path = self.folder / f"photo {i}.jpg"
+            path.write_bytes(bytes([i]) * 12)
+            self.files.append(FileUpload.create(path))
         self.enterContext(patch.object(BunkrUploader, "_get_album_id", return_value=42))
         self.prepare = self.enterContext(
             patch.object(BunkrUploader, "_prepare_uploads", return_value=tuple(self.files))
@@ -94,11 +100,47 @@ class SyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.file for r in results], self.files[1:])
 
     async def test_one_remote_entry_skips_only_one_recursive_match(self):
-        self.files[1] = FileUpload.create(Path("nested/photo 0.jpg"), 12)
+        nested = self.folder / "nested" / self.files[0].name
+        nested.parent.mkdir()
+        nested.write_bytes(b"y" * 12)
+        self.files[1] = FileUpload.create(nested)
         self.prepare.return_value = tuple(self.files)
         with patch.object(BunkrAPI, "list_uploads", return_value=[entry(1, "photo 0.jpg")]):
             results = await self.client.upload(Path(), recurse=True)
         self.assertEqual([r.file for r in results], self.files[1:])
+
+    async def test_duplicate_sent_once_then_skipped_on_resume(self):
+        first, copy, distinct = self.files
+        copy.path.write_bytes(first.path.read_bytes())
+        remote = [entry(0, first.name), entry(2, distinct.name)]
+        with (
+            patch.object(BunkrAPI, "list_uploads", side_effect=[[], remote, remote]),
+            self.assertLogs("bunkr", "INFO") as logs,
+        ):
+            self.send.side_effect = [
+                UploadResponse(
+                    files=[FileResponse(name=f.name, url=f"https://example.test/f/file{i}")]
+                )
+                for i, f in ((0, first), (2, distinct))
+            ]
+            results = await self.client.upload(self.folder)
+            self.assertTrue(await self.client.verify(results))
+            self.assertEqual(await self.client.upload(self.folder), [])
+        self.assertEqual([r.file for r in results], [first, distinct])
+        self.assertCountEqual(self.saved, results)
+        self.assertEqual(self.node.await_count, 2)
+        self.assertEqual(self.send.await_count, 2)
+        self.assertIn("Skipped: 1 | To upload: 2 | Local duplicates: 1", logs.output[0])
+        self.assertIn("Present: 2/2 | Missing: 0", logs.output[-2])
+        self.assertIn("Skipped: 3 | To upload: 0 | Local duplicates: 1", logs.output[-1])
+
+    async def test_existing_copy_takes_priority_over_earlier_pending_name(self):
+        first, distinct, last = self.files
+        last.path.write_bytes(first.path.read_bytes())
+        with patch.object(BunkrAPI, "list_uploads", return_value=[entry(2, last.name)]):
+            results = await self.client.upload(self.folder)
+        self.assertEqual([r.file for r in results], [distinct])
+        self.node.assert_awaited_once()
 
     async def test_failed_second_page_never_starts_uploads(self):
         page = {"files": [entry(i, f"other{i}.jpg").model_dump() for i in range(50)]}
@@ -124,6 +166,26 @@ class SyncTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SyncFileTests(unittest.IsolatedAsyncioTestCase):
+    def test_only_hash_repeated_sizes_with_pending_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            files = []
+            for i, data in enumerate((b"", b"", b"a", b"bc", b"de")):
+                path = Path(folder) / str(i)
+                path.write_bytes(data)
+                files.append(FileUpload.create(path))
+            with patch("hashlib.file_digest", wraps=hashlib.file_digest) as digest:
+                pending = deduplicate_uploads(tuple(files), files[:3])
+                self.assertEqual(pending, [files[0], files[2]])
+                self.assertEqual(digest.call_count, 2)
+
+    def test_read_failure_keeps_candidate_in_queue(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first = Path(folder) / "first.jpg"
+            first.write_bytes(b"abc")
+            files = (FileUpload.create(first), FileUpload.create(Path(folder) / "missing.jpg", 3))
+            with self.assertLogs("bunkr.verification", "WARNING"):
+                self.assertEqual(deduplicate_uploads(files, list(files)), list(files))
+
     def test_matching_prefers_literal_names_and_handles_truncated_names(self):
         literal = FileUpload.create(Path("photo%201.jpg"), 12)
         spaced = FileUpload.create(Path("photo 1.jpg"), 12)
@@ -151,7 +213,7 @@ class SyncFileTests(unittest.IsolatedAsyncioTestCase):
             (logs / "old.results.jsonl").write_text("invalid JSON")
             (folder / "uploaded_bunkr.log").write_text("new.jpg\n")
             for name in ("done.jpg", "new.jpg"):
-                (folder / name).write_bytes(b"x" * 12)
+                (folder / name).write_bytes(name[0].encode() * 12)
             client = BunkrUploader(Config(token="test", album="Photos"))
             results = await client.upload(folder, recurse=True)
             self.assertEqual([r.file.name for r in results], ["new.jpg"])

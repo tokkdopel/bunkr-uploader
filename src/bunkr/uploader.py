@@ -16,7 +16,7 @@ from bunkr.api.errors import ChunkUploadError, FileUploadError, UploadSyncError,
 from bunkr.api.responses import FileResponse, UploadResponse
 from bunkr.api.upload import Chunk, FileUpload
 from bunkr.logger import UPLOAD_DETAIL, utc_now
-from bunkr.verification import pending_uploads, verify_uploads
+from bunkr.verification import deduplicate_uploads, pending_uploads, verify_uploads
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -258,12 +258,15 @@ class BunkrUploader(ApiProxy):
                     ) from exc
                 await asyncio.sleep(self.config.delay)
 
-        files_to_upload = pending_uploads(files, remote)
+        pending = pending_uploads(files, remote)
+        files_to_upload = await asyncio.to_thread(deduplicate_uploads, files, pending)
+        duplicates = len(pending) - len(files_to_upload)
         logger.info(
-            "Sync %s | Skipped: %d | To upload: %d",
+            "Sync %s | Skipped: %d | To upload: %d%s",
             destination,
             len(files) - len(files_to_upload),
             len(files_to_upload),
+            f" | Local duplicates: {duplicates}" if duplicates else "",
         )
         return files_to_upload
 

@@ -78,7 +78,7 @@ class FailoverTests(unittest.IsolatedAsyncioTestCase):
                 files = []
                 for name in ("first.jpg", "second.jpg"):
                     path = Path(tmp) / name
-                    path.write_bytes(b"a")
+                    path.write_bytes(name[0].encode())
                     files.append(FileUpload.create(path))
 
                 replies = [SAME_NODE, http_error(502)]

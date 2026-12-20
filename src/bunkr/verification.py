@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from collections import Counter, defaultdict
+from itertools import chain
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
@@ -39,6 +41,42 @@ def pending_uploads(files: tuple[FileUpload, ...], remote: list[ListedUpload]) -
         else:
             pending.append(file)
     return pending
+
+
+def deduplicate_uploads(
+    files: tuple[FileUpload, ...], pending: list[FileUpload]
+) -> list[FileUpload]:
+    """Keep one local copy per content, preferring files matched in the destination."""
+    counts = Counter(file.size for file in files)
+    candidates = {file.size for file in pending if counts[file.size] > 1}
+    if not candidates:
+        return pending
+
+    pending_paths = {file.path for file in pending}
+    matched = (file for file in files if file.path not in pending_paths)
+    seen = {}
+    unique = []
+    # A local copy that already matches the album may sort after a new filename.
+    for file in chain(matched, pending):
+        if file.size in candidates:
+            try:
+                with file.path.open("rb") as source:
+                    digest = hashlib.file_digest(source, "sha256").digest()
+            except OSError:
+                # Never discard an upload based on size alone.
+                logger.warning("Could not check %s for duplicate content", file.name)
+            else:
+                key = (file.size, digest)
+                if key in seen:
+                    if file.path in pending_paths:
+                        logger.debug(
+                            "Skipping duplicate %s (same content as %s)", file.name, seen[key]
+                        )
+                    continue
+                seen[key] = file.name
+        if file.path in pending_paths:
+            unique.append(file)
+    return unique
 
 
 def missing_uploads(
