@@ -10,6 +10,7 @@ from pydantic import ByteSize
 
 from bunkr.__main__ import _upload
 from bunkr.api import BunkrAPI
+from bunkr.api.errors import UploadSyncError
 from bunkr.api.responses import FileResponse, ListedUpload, UploadResponse
 from bunkr.api.upload import FileUpload
 from bunkr.config import Config
@@ -99,15 +100,51 @@ class SyncTests(unittest.IsolatedAsyncioTestCase):
         request.assert_awaited_once_with("uploads/0", headers={"Filters": "albumid:-"})
         self.assertEqual([r.file for r in results], self.files[1:])
 
-    async def test_one_remote_entry_skips_only_one_recursive_match(self):
+    async def test_partial_homonyms_stop_before_writing_in_either_order(self):
         nested = self.folder / "nested" / self.files[0].name
         nested.parent.mkdir()
         nested.write_bytes(b"y" * 12)
         self.files[1] = FileUpload.create(nested)
+        with patch.object(BunkrAPI, "list_uploads", return_value=[entry(1, "photo 0.jpg")]):
+            for order in (self.files, self.files[::-1]):
+                self.prepare.return_value = tuple(order)
+                with self.assertRaisesRegex(UploadSyncError, "same name and size"):
+                    await self.client.upload(Path(), recurse=True)
+        self.node.assert_not_awaited()
+        self.send.assert_not_awaited()
+
+    async def test_identical_homonyms_resume_and_send_only_other_file(self):
+        nested = self.folder / "nested" / self.files[0].name
+        nested.parent.mkdir()
+        nested.write_bytes(self.files[0].path.read_bytes())
+        self.files[1] = FileUpload.create(nested)
         self.prepare.return_value = tuple(self.files)
         with patch.object(BunkrAPI, "list_uploads", return_value=[entry(1, "photo 0.jpg")]):
             results = await self.client.upload(Path(), recurse=True)
-        self.assertEqual([r.file for r in results], self.files[1:])
+        self.assertEqual([r.file for r in results], [self.files[2]])
+
+    async def test_partial_homonyms_with_unreadable_copy_stop(self):
+        self.files[1] = FileUpload.create(self.folder / "missing" / self.files[0].name, 12)
+        self.prepare.return_value = tuple(self.files)
+        with (
+            patch.object(BunkrAPI, "list_uploads", return_value=[entry(1, "photo 0.jpg")]),
+            self.assertLogs("bunkr.verification", "WARNING"),
+            self.assertRaisesRegex(UploadSyncError, "same name and size"),
+        ):
+            await self.client.upload(Path(), recurse=True)
+        self.send.assert_not_awaited()
+
+    async def test_ambiguous_encoded_name_on_resume_does_not_choose_a_copy(self):
+        literal = self.folder / "photo%200.jpg"
+        literal.write_bytes(b"x" * 12)
+        self.prepare.return_value = (self.files[0], FileUpload.create(literal))
+        with (
+            patch.object(BunkrAPI, "list_uploads", return_value=[entry(1, literal.name)]),
+            self.assertRaisesRegex(UploadSyncError, "same name and size"),
+        ):
+            await self.client.upload(Path())
+        self.node.assert_not_awaited()
+        self.send.assert_not_awaited()
 
     async def test_duplicate_sent_once_then_skipped_on_resume(self):
         first, copy, distinct = self.files

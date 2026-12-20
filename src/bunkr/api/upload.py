@@ -23,6 +23,7 @@ class Chunk:
     index: int
     total: int
     offset: int
+    chunk_size: int | None = None  # Nominal size, even for a shorter final chunk.
 
 
 @dataclasses.dataclass(slots=True, kw_only=True)

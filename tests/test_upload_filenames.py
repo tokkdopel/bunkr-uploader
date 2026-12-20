@@ -22,7 +22,14 @@ class UploadFilenameTests(unittest.IsolatedAsyncioTestCase):
             path = Path(folder) / name
             path.write_bytes(b"abc")
             upload = FileUpload.create(path)
-            with patch.object(BunkrAPI, "_request_json", return_value={"success": True}) as request:
+            with patch.object(
+                BunkrAPI,
+                "_request_json",
+                return_value={
+                    "success": True,
+                    "files": [{"name": "sample.jpg", "url": "https://example.test/f/ok"}],
+                },
+            ) as request:
                 await BunkrAPI().upload(upload, URL("https://example.test/api/"))
             direct = request.await_args.kwargs["form"]
             chunked = _create_chunk_form(upload, Chunk(b"abc", 0, 1, 0), 3)

@@ -24,7 +24,7 @@ class Config(BaseModel, defer_build=True):
     "Maximum upload attempts per file, including the first"
 
     chunk_retries: int = Field(default=2, gt=0)
-    "How many times to retry a failed chunk upload"
+    "Maximum attempts per chunk, including the first"
 
     delay: float = Field(default=1.0, ge=0)
     "How many seconds to wait in between failed upload attempts"

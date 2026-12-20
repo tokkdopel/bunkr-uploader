@@ -61,7 +61,10 @@ class UploadProgressTests(unittest.IsolatedAsyncioTestCase):
         async def send(_api, _url, *, form, headers):
             body = form()
             await body.write(writer)
-            return {"success": True}
+            return {
+                "success": True,
+                "files": [{"name": "sample.jpg", "url": "https://example.test/f/ok"}],
+            }
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(BunkrAPI, "_request_json", send):
             path = Path(tmp) / "photo.jpg"

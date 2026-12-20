@@ -7,10 +7,11 @@ from rich.traceback import install
 
 from bunkr import __package_name__, __version__
 from bunkr.api import BunkrAPI
-from bunkr.api.errors import UploadSyncError
+from bunkr.api.errors import NodeUnavailableError, UploadSyncError
 from bunkr.config import Config
+from bunkr.cooldown import cache_directory
 from bunkr.logger import CONSOLE, setup_logger
-from bunkr.uploader import BunkrUploader
+from bunkr.uploader import BunkrUploader, log_results
 
 logger = logging.getLogger(__name__)
 
@@ -21,17 +22,20 @@ install(width=200)
 async def _upload(path: Path, recurse: bool, config: Config) -> None:
     async with setup_logger() as json_logger:
         logger.debug(f'Uploading "{path}"')
-        logger.debug(f"Using params: \n {config.model_dump_json(indent=4)}")
-        async with BunkrUploader(config, upload_callback=json_logger) as client:
-            try:
+        logger.debug("Using params: %s", config.model_dump_json(exclude={"token"}))
+        try:
+            async with BunkrUploader(
+                config, upload_callback=json_logger, cooldown_dir=cache_directory()
+            ) as client:
                 results = await client.upload(path, recurse=recurse)
-            except UploadSyncError as exc:
-                logger.error("%s", exc)
-                raise SystemExit(1) from None
-            for result in results:
-                info = f"success: {result.result.success}, url: {result.result.files[0].url}"
-                logger.info(f"{result.file.name}: {info}")
-            verified = await client.verify(results)
+                log_results(results)
+                verified = await client.verify(results)
+        except (UploadSyncError, NodeUnavailableError) as exc:
+            logger.error("%s", exc)
+            raise SystemExit(1) from None
+        except TimeoutError:
+            logger.error("Bunkr API timed out. Run the same command again to sync and resume.")
+            raise SystemExit(1) from None
 
     if not verified or any(not result.result.success for result in results):
         raise SystemExit(1)

@@ -9,7 +9,11 @@ again to send only the files missing from your destination.
 - Create an album by name or add files to an existing one.
 - Upload files in parallel and split large files into chunks automatically.
 - Set separate attempt limits for files and chunks.
-- Request another server after an HTTP 502 error and restart the affected file.
+- Switch servers after HTTP 502 when restarting the file is safe.
+- Remember five-minute server cooldowns across CLI runs.
+- Recheck pending files before one automatic retry on another server.
+- Retry uploads rejected with HTTP 413 using smaller chunks.
+- Check uncertain uploads against the destination and pause the queue during server lookup timeouts.
 - Track each upload with a progress bar, server address, and final file link.
 - Skip files already in the destination without relying on local logs.
 - Verify new uploads against the destination and save per-file results in JSONL.
@@ -70,6 +74,85 @@ two uploads at a time and waits three seconds between failed attempts.
 bunkr upload -n "Summer trip" --recurse -c 2 --retries 5 --chunk-retries 5 --delay 3 "D:\Photos\Summer trip"
 ```
 
+### Automatic recovery from HTTP 413
+
+If a server rejects a file or chunk as too large, the uploader restarts that
+file from the beginning with chunks up to half the rejected size, capped at
+5 MiB and the configured chunk limit. Other uploads keep their original settings.
+
+If the server rejects the smaller chunks too, the uploader requests another
+server. It also requests another server if the rejection occurs on a short
+final chunk or during finalization. Each restart counts toward `--retries`.
+The service's maximum file size still applies.
+
+### Timeouts and resuming a batch
+
+The uploader retries temporary failures during the service check, token
+verification and album listing after 5, 10, 20 and 40 seconds. It reports
+which step is waiting. This retry policy never repeats an album creation request.
+
+If a direct upload or the final step of a chunked upload loses its response,
+the uploader marks that file as pending and continues with the rest of the
+queue. This also covers HTTP 408, server errors and missing or malformed
+success responses when the server may have saved the file.
+
+At the end of the batch, all pending files share one destination listing per
+check. A single new ID with a matching filename and byte size confirms a file.
+The uploader checks again after 1, 2 and 4 seconds if needed. A longer
+`--delay` takes precedence. Temporary listing failures use separate waits of
+5, 10, 20 and 40 seconds. Each page has a 30-second deadline, each listing
+has 120 seconds and each round of confirmation checks has 180 seconds.
+
+If a direct upload receives HTTP 502 or 503 before the final block of file data
+starts, the uploader can retry within the attempt limit. HTTP 502 requests
+another server and HTTP 503 retries on the current server. A connection
+timeout can also trigger an immediate server switch.
+
+A single chunk cannot finish the file. The uploader retries the first timeout
+on that chunk if the chunk attempt limit allows it. A second timeout on that
+chunk or an exhausted chunk limit ends the file attempt. Switching servers
+restarts the file from byte zero.
+
+If the server lookup times out, the queue pauses while one worker retries
+after 5, 10, 20 and 40 seconds. A longer `--delay` takes precedence. These waits
+are in addition to the time each request takes. The queue resumes automatically
+when the lookup succeeds. If all four checks fail, the command exits with
+status 1 and leaves pending files for the next run. Keep the album and run
+the same command again to sync and resume.
+
+### Automatic second round
+
+Pending HTTP 502 and 503 responses get an extra destination check after 8
+seconds. If files still appear to be missing, the uploader looks for a
+different server outside cooldown. It waits at least 8 more seconds before
+the second round and refreshes the destination before each group of parallel
+uploads. Files that have appeared in the meantime are confirmed without
+another upload.
+
+Each eligible file gets at most one more upload attempt within `--retries`.
+With `--retries 1` there is no second round. The uploader skips the retry if
+the match is ambiguous, the listing is unavailable or incomplete, or no
+alternative server is available. If the second response is lost, the uploader
+checks the destination again and stops there.
+
+The CLI reports unresolved files, verifies accepted uploads and exits with
+status 1 if any files remain pending. A delayed listing can still lead to a
+duplicate if the original upload appears only after the retry starts. Allow
+the destination to settle before running the same command again.
+
+### Server cooldowns
+
+Three consecutive HTTP 502 failures or three consecutive timeouts on one
+server start a five-minute cooldown. The CLI remembers the remaining time
+across runs, even from a different working directory. During normal uploads
+it can still use a cooling server as a last resort.
+
+On Windows the CLI stores empty marker files in
+`%LOCALAPPDATA%\bunkr\cooldowns`. Other systems use
+`$XDG_CACHE_HOME/bunkr/cooldowns` or `~/.cache/bunkr/cooldowns`. Each marker
+uses a hash of the server origin and its modification time. If the cache
+is unavailable, cooldowns still work in memory for the current run.
+
 ## One-way sync
 
 Run the same command again to resume an interrupted batch or add files to an album.
@@ -77,7 +160,9 @@ Run the same command again to resume an interrupted batch or add files to an alb
 Before sending any files, the uploader reads the destination's file list. With
 `-n` it checks only that album. Without `-n` it checks only files without an album.
 It never uses a local log to decide what to skip. If the listing fails twice, the
-command exits with status 1 before sending any files.
+command exits with status 1 before sending any files. It also stops if an
+unnamed destination entry has the same size as a pending file. Wait for the
+listing to update or inspect the destination before resuming.
 
 A remote match requires the same filename and size in bytes. Each remote entry
 counts once, even when using `--recurse`. The uploader recognizes older URL-encoded
@@ -90,6 +175,11 @@ have different names or are in subfolders. If any copy already matches the
 destination, the uploader skips the whole group. The `Local duplicates` count
 appears only when it is nonzero and is included in `Skipped`.
 
+If the destination matches only some files with the same name and size, the
+uploader checks whether the local copies are identical. If they differ or
+cannot be read, it stops before uploading. Check which file is missing and
+give it a distinct name before resuming.
+
 The sync summary shows how many files were skipped and how many will be sent.
 If all files are present, the command succeeds without contacting an upload node.
 Sync never downloads, deletes, moves or replaces remote files. Removing a local
@@ -97,16 +187,19 @@ file leaves the remote copy intact. An interrupted file starts over on the next 
 
 ## Upload verification
 
-After the batch, the CLI checks the files accepted during this run. The per-file
-log lines and JSONL records report the actual upload responses. The final summary
-reports how many of those files were found in the destination. Files skipped
-during sync have already been checked and are excluded from these counts.
+After the batch, the CLI checks accepted files against new destination IDs.
+Files skipped during sync are excluded. A file confirmed by the listing gets
+one JSONL record even if the listing has no link. The batch summary counts
+unconfirmed uploads separately from failed uploads.
+On a controlled interruption, it finishes writing queued JSONL records before exiting.
 
-The check uses the file link identifier and size. When an identifier is unavailable,
-it compares the decoded filename and size. A remote file counts only once.
-If files are missing or the listing fails, the CLI reads the destination again after
-one second. It lists missing filenames or reports an incomplete check and exits
-with status 1 if a problem remains. It never resends or moves files during verification.
+A recovered file must still have the same ID and size. Other results use the
+file link identifier and size, falling back to filename and size when an
+identifier is unavailable. Each remote file counts once. If files are missing
+or the listing fails, the CLI checks again after one second. It reports missing
+files, an incomplete check or additional new IDs matching accepted names and
+sizes (possible duplicates) and exits with status 1 if a problem remains.
+Verification never resends, deletes or moves files.
 
 The uploader writes logs and `*.results.jsonl` files to `bunkr_uploader_logs`
 in the current working directory. Folder uploads skip these files and

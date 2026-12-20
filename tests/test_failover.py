@@ -11,6 +11,7 @@ from yarl import URL
 
 from bunkr import progress
 from bunkr.api import BunkrAPI, _create_chunk_form
+from bunkr.api.errors import UploadSyncError
 from bunkr.api.upload import FileUpload
 from bunkr.config import Config
 from bunkr.uploader import BunkrUploader
@@ -18,7 +19,7 @@ from bunkr.uploader import BunkrUploader
 FIRST = URL("https://first.example/api/")
 SECOND = URL("https://second.example/api/")
 THIRD = URL("https://third.example/api/")
-OK = {"success": True}
+OK = {"success": True, "files": [{"name": "sample.jpg", "url": "https://example.test/f/ok"}]}
 SAME_NODE = {"success": True, "url": str(FIRST)}
 NEW_NODE = {"success": True, "url": str(SECOND)}
 
@@ -29,6 +30,10 @@ def http_error(status):
 
 
 class FailoverTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch("bunkr.uploader._GATEWAY_VISIBILITY_DELAYS", (0, 0, 0, 0)))
+        self.listing = self.enterContext(patch.object(BunkrAPI, "list_uploads", return_value=[]))
+
     async def run_upload(self, data, replies, **options):
         client = BunkrUploader(Config(token="test", delay=0, chunk_size=2, **options))
         request = AsyncMock(side_effect=replies)
@@ -39,20 +44,69 @@ class FailoverTests(unittest.IsolatedAsyncioTestCase):
             patch.object(BunkrAPI, "_request_json", new=request),
             patch("bunkr.api._create_chunk_form", wraps=_create_chunk_form) as make_form,
             progress.new_progress(),
-            self.assertLogs("bunkr.uploader", level="ERROR"),
+            self.assertLogs("bunkr.uploader", level="WARNING"),
         ):
             path = Path(tmp) / "sample"
             path.write_bytes(data)
             result = await client._upload(FileUpload.create(path), FIRST)
+            await client._recover_pending([result], None)
         destinations = [call.args[0] for call in request.await_args_list]
         chunks = [(call.args[1].index, call.args[1].data) for call in make_form.call_args_list]
         return result.success, destinations, chunks
 
-    async def test_direct_502_switches_node(self):
+    async def test_direct_502_before_payload_switches_node(self):
         self.assertEqual(
             await self.run_upload(b"a", [http_error(502), NEW_NODE, OK]),
             (True, [FIRST / "upload", "node", SECOND / "upload"], []),
         )
+        self.listing.assert_not_awaited()
+
+    async def test_gateway_error_during_write_retries_only_before_final_block(self):
+        first_block = b"a" * 65536
+        last_block = b"b"
+        data = first_block + last_block
+        info = SimpleNamespace(chunkSize=SimpleNamespace(max=len(data)))
+        with tempfile.TemporaryDirectory() as tmp, progress.new_progress():
+            path = Path(tmp) / "sample.jpg"
+            path.write_bytes(data)
+            for status in (502, 503):
+                for block in (first_block, last_block):
+                    with self.subTest(status=status, final=block is last_block):
+                        client = BunkrUploader(Config(token="test", delay=0))
+                        self.listing.reset_mock()
+                        destinations = []
+
+                        async def write(part, *, target=block, code=status):
+                            if bytes(part) == target:
+                                raise http_error(code)
+
+                        async def send(url, *, form, headers, calls=destinations, writer=write):
+                            calls.append(url)
+                            if len(calls) == 1:
+                                await form().write(SimpleNamespace(write=writer))
+                            return OK
+
+                        with (
+                            patch.object(BunkrAPI, "check", return_value=info),
+                            patch.object(BunkrAPI, "_request_json", side_effect=send),
+                            patch.object(
+                                BunkrUploader, "_request_upload_server", return_value=SECOND
+                            ),
+                            self.assertLogs("bunkr.uploader", "WARNING"),
+                        ):
+                            if block is last_block:
+                                result = await client._upload(FileUpload.create(path), FIRST)
+                                self.listing.assert_not_awaited()
+                                with self.assertRaises(UploadSyncError):
+                                    await client._recover_pending([result], None)
+                                self.assertEqual(self.listing.await_count, 5)
+                                self.assertEqual(destinations, [FIRST / "upload"])
+                            else:
+                                result = await client._upload(FileUpload.create(path), FIRST)
+                                self.assertTrue(result.success)
+                                self.listing.assert_not_awaited()
+                                retry = SECOND if status == 502 else FIRST
+                                self.assertEqual(destinations, [FIRST / "upload", retry / "upload"])
 
     async def test_repeated_node_does_not_waste_the_next_upload(self):
         self.assertEqual(
@@ -61,6 +115,7 @@ class FailoverTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_transient_lookup_failure_does_not_consume_an_upload_attempt(self):
+        self.enterContext(patch("bunkr.uploader.API_BACKOFF", (0,)))
         for error in (http_error(503), TimeoutError(), ClientConnectionError()):
             with self.subTest(error=type(error).__name__):
                 replies = [http_error(502), error, NEW_NODE, OK]
@@ -118,23 +173,10 @@ class FailoverTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
 
-    async def test_finish_502_restarts_file(self):
-        self.assertEqual(
-            await self.run_upload(b"abc", [OK, OK, http_error(502), NEW_NODE, OK, OK, OK]),
-            (
-                True,
-                [
-                    FIRST / "upload",
-                    FIRST / "upload",
-                    FIRST / "upload/finishchunks",
-                    "node",
-                    SECOND / "upload",
-                    SECOND / "upload",
-                    SECOND / "upload/finishchunks",
-                ],
-                [(0, b"ab"), (1, b"c"), (0, b"ab"), (1, b"c")],
-            ),
-        )
+    async def test_finish_502_never_restarts_an_unconfirmed_write(self):
+        with self.assertRaisesRegex(UploadSyncError, "No automatic resend"):
+            await self.run_upload(b"abc", [OK, OK, http_error(502)])
+        self.assertEqual(self.listing.await_count, 5)
 
     async def test_default_allows_three_attempts(self):
         third_node = {"success": True, "url": str(THIRD)}
@@ -175,6 +217,8 @@ class FailoverTests(unittest.IsolatedAsyncioTestCase):
 class CooldownTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.client = BunkrUploader(Config(token="test", retries=1, delay=0, chunk_size=2))
+        self.enterContext(patch("bunkr.uploader._GATEWAY_VISIBILITY_DELAYS", (0, 0, 0, 0)))
+        self.enterContext(patch.object(BunkrAPI, "list_uploads", return_value=[]))
         self.clock = self.enterContext(patch("bunkr.uploader.monotonic", return_value=100))
         info = SimpleNamespace(chunkSize=SimpleNamespace(max=2))
         self.enterContext(patch.object(BunkrAPI, "check", return_value=info))
@@ -233,10 +277,13 @@ class CooldownTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_chunk_and_finish_failures_count_once_and_retry_avoids_cooling_node(self):
         with self.assertLogs("bunkr.uploader", level="ERROR"):
-            for replies in ([OK, http_error(502)], [OK, OK, http_error(502)]):
-                self.request.side_effect = replies
-                result = await self.client._upload(self.sample(data=b"abc"), FIRST)
-                self.assertFalse(result.success)
+            self.request.side_effect = [OK, http_error(502)]
+            result = await self.client._upload(self.sample(data=b"abc"), FIRST)
+            self.assertFalse(result.success)
+            self.request.side_effect = [OK, OK, http_error(502)]
+            result = await self.client._upload(self.sample(data=b"abc"), FIRST)
+            with self.assertRaises(UploadSyncError):
+                await self.client._recover_pending([result], None)
             self.assertEqual(await self.select(SAME_NODE), FIRST)
             await self.fail(FIRST)
             self.client.config.retries = 2

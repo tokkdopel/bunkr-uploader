@@ -4,19 +4,37 @@ import asyncio
 import dataclasses
 import datetime  # noqa: TC003
 import logging
+from collections import Counter
 from time import monotonic
 from typing import TYPE_CHECKING, ClassVar, Self
+from urllib.parse import unquote
+from uuid import uuid4
 
 from aiohttp import ClientConnectionError, ClientError, ClientPayloadError, ClientResponseError
 from pydantic import TypeAdapter
 
-from bunkr import aio, progress
-from bunkr.api import ApiProxy, BunkrAPI
-from bunkr.api.errors import ChunkUploadError, FileUploadError, UploadSyncError, is_bad_gateway
-from bunkr.api.responses import FileResponse, UploadResponse
+from bunkr import aio, cooldown, progress
+from bunkr.api import API_BACKOFF, ApiProxy, BunkrAPI
+from bunkr.api.errors import (
+    ChunkUploadError,
+    FileUploadError,
+    NodeUnavailableError,
+    UploadSyncError,
+    is_bad_gateway,
+    is_payload_too_large,
+    is_timeout,
+    may_have_committed,
+)
+from bunkr.api.responses import FileResponse, NodeResponse, UploadResponse
 from bunkr.api.upload import Chunk, FileUpload
 from bunkr.logger import UPLOAD_DETAIL, utc_now
-from bunkr.verification import deduplicate_uploads, pending_uploads, verify_uploads
+from bunkr.verification import (
+    deduplicate_uploads,
+    matches_upload,
+    missing_uploads,
+    pending_uploads,
+    verify_uploads,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -24,13 +42,26 @@ if TYPE_CHECKING:
 
     from yarl import URL
 
+    from bunkr.api.responses import ListedUpload
     from bunkr.config import Config
 
 
 logger = logging.getLogger(__name__)
 _NODE_ATTEMPTS = 3
+_VISIBILITY_DELAYS = (1, 2, 4)
+_GATEWAY_VISIBILITY_DELAYS = (*_VISIBILITY_DELAYS, 8)
+_RECHECK_DELAY = 8
+_RECOVERY_TIMEOUT = 180
 _COOLDOWN_THRESHOLD = 3
-_COOLDOWN_SECONDS = 300
+_MAX_RETRY_CHUNK_SIZE = 5 * 1024 * 1024
+
+
+def _smaller_chunk_size(payload_size: int | None, chunk_size: int | None, limit: int) -> int | None:
+    # A rejected finish request has no file data. A short last chunk means
+    # this server already accepted larger chunks from the same upload.
+    if payload_size is None or payload_size < 2 or (chunk_size and payload_size < chunk_size):
+        return None
+    return min(payload_size // 2, _MAX_RETRY_CHUNK_SIZE, limit)
 
 
 def _failed_upload(upload: FileUpload) -> UploadResponse:
@@ -52,27 +83,61 @@ class FileUploadResult:
         return cls._serializer(self).decode()
 
 
+def log_results(results: list[FileUploadResult]) -> None:
+    for result in results:
+        url = result.result.files[0].url if result.result.files else None
+        logger.info("%s: success: %s, url: %s", result.file.name, result.result.success, url)
+
+
+@dataclasses.dataclass(slots=True)
+class _PendingWrite:
+    file: FileUpload
+    gateway: bool
+    server: URL
+    attempts: int
+    chunk_size: int | None
+    unsafe: bool = False
+    problem: str | None = None
+
+
+_Outcome = FileUploadResult | _PendingWrite | None
+
+
 @dataclasses.dataclass(slots=True)
 class BunkrUploader(ApiProxy):
     config: Config
     upload_callback: Callable[[FileUploadResult], None] = lambda _: None
+    cooldown_dir: Path | None = None
 
     _api: BunkrAPI = dataclasses.field(init=False)
     _sem: asyncio.BoundedSemaphore = dataclasses.field(init=False)
-    _consecutive_502s: dict[URL, int] = dataclasses.field(init=False, default_factory=dict)
+    _failures: dict[URL, tuple[str, int]] = dataclasses.field(init=False, default_factory=dict)
     _cooldowns: dict[URL, float] = dataclasses.field(init=False, default_factory=dict)
+    _nodes_ready: asyncio.Event = dataclasses.field(init=False, default_factory=asyncio.Event)
+    _nodes_offline: bool = dataclasses.field(init=False, default=False)
+    _initial_ids: set[int] = dataclasses.field(init=False, default_factory=set)
+    _claimed_ids: set[int] = dataclasses.field(init=False, default_factory=set)
+    _pending_names: Counter[tuple[str, int]] = dataclasses.field(
+        init=False, default_factory=Counter
+    )
+    _sync_error: UploadSyncError | None = dataclasses.field(init=False, default=None)
 
     def __post_init__(self) -> None:
-        self._api = BunkrAPI(self.config.token, self.config.chunk_size or 0)
+        self._api = BunkrAPI(
+            self.config.token, self.config.chunk_size or 0, retry_delay=self.config.delay
+        )
         self._sem = asyncio.BoundedSemaphore(self.config.concurrent_uploads)
+        self._nodes_ready.set()
 
     async def _direct_upload(self, upload: FileUpload, server: URL) -> UploadResponse:
         with progress.new_upload(upload.name, upload.size) as hook:
             return await self._api.upload(upload, server, on_progress=hook.advance)
 
-    async def _chunked_upload(self, upload: FileUpload, server: URL) -> UploadResponse:
+    async def _chunked_upload(
+        self, upload: FileUpload, server: URL, chunk_size: int
+    ) -> UploadResponse:
         with progress.new_upload(upload.name, upload.size) as hook:
-            chunk_gen = _iter_chunked(upload, self._api.chunk_size)
+            chunk_gen = _iter_chunked(upload, chunk_size)
             try:
                 async for chunk in chunk_gen:
                     _ = await self.__upload_chunk(upload, server, chunk)
@@ -84,6 +149,7 @@ class BunkrUploader(ApiProxy):
 
     async def __upload_chunk(self, upload: FileUpload, server: URL, chunk: Chunk) -> None:
         """Upload a single chunk with retry mechanism."""
+        timeouts = 0
         for attempt in range(self.config.chunk_retries):
             msg = (
                 f"Uploading chunk {chunk.index + 1} of file '{upload.name}'"
@@ -95,64 +161,380 @@ class BunkrUploader(ApiProxy):
                 return
 
             except ChunkUploadError as e:
-                if attempt < self.config.chunk_retries - 1 and not is_bad_gateway(e.__cause__):
-                    logger.error(str(e), extra=UPLOAD_DETAIL)
-                    await asyncio.sleep(self.config.delay)
-                    continue
-                raise FileUploadError(upload) from e.__cause__
+                cause = e.__cause__
+                if is_timeout(cause):
+                    timeouts += 1
+                if (
+                    attempt == self.config.chunk_retries - 1
+                    or is_bad_gateway(cause)
+                    or is_payload_too_large(cause)
+                    or timeouts >= 2
+                ):
+                    raise FileUploadError(upload, payload_size=len(chunk.data)) from cause
+                logger.error(str(e), extra=UPLOAD_DETAIL)
+                await asyncio.sleep(self.config.delay)
 
-    def _record_502(self, server: URL) -> None:
+    def _record_failure(self, server: URL, reason: str) -> None:
         # Parallel uploads can finish after the cooldown starts. Don't extend it.
         now = monotonic()
         if self._cooldowns.get(server, 0) > now:
             return
-        count = self._consecutive_502s.get(server, 0) + 1
+        last_reason, count = self._failures.get(server, (reason, 0))
+        count = count + 1 if last_reason == reason else 1
         if count < _COOLDOWN_THRESHOLD:
-            self._consecutive_502s[server] = count
+            self._failures[server] = reason, count
             return
-        self._consecutive_502s.pop(server, None)
-        self._cooldowns[server] = now + _COOLDOWN_SECONDS
-        logger.debug("HTTP 502: cooling down %s for %d seconds", server, _COOLDOWN_SECONDS)
+        self._failures.pop(server, None)
+        self._cooldowns[server] = now + cooldown.COOLDOWN_SECONDS
+        if self.cooldown_dir is not None:
+            cooldown.update(self.cooldown_dir, server, active=True)
+        logger.debug(
+            "%s: cooling down %s for %d seconds", reason, server, cooldown.COOLDOWN_SECONDS
+        )
 
-    async def _upload(self, upload: FileUpload, server: URL) -> UploadResponse:
+    def _match_write(self, upload: FileUpload, remote: list[ListedUpload]) -> UploadResponse | None:
+        candidates = []
+        for entry in remote:
+            if entry.id in self._initial_ids or entry.size != upload.size:
+                continue
+            name = entry.original or entry.name
+            if not name or not matches_upload(upload, entry):
+                continue
+            owners = sum(self._pending_names[n, entry.size] for n in {name, unquote(name)})
+            if owners > 1 or entry.id in self._claimed_ids:
+                raise UploadSyncError(
+                    f"Cannot confirm {upload.name}: same name and size or encoded aliases."
+                )
+            candidates.append(entry)
+
+        if len(candidates) > 1:
+            raise UploadSyncError(f"Multiple new matches for {upload.name}.")
+        if not candidates:
+            return None
+        match = candidates[0]
+        self._claimed_ids.add(match.id)
+        logger.debug("Confirmed %s by listing (ID %d)", upload.name, match.id)
+        return match.recovered_response(upload.name)
+
+    def _apply_listing(
+        self,
+        outcomes: list[_Outcome],
+        pending: dict[int, _PendingWrite],
+        remote: list[ListedUpload],
+    ) -> None:
+        unnamed = {row.size for row in remote if not (row.original or row.name)}
+        for index, item in list(pending.items()):
+            if item.file.size in unnamed or any(
+                row.id in self._initial_ids and matches_upload(item.file, row) for row in remote
+            ):
+                item.unsafe = True
+            try:
+                response = self._match_write(item.file, remote)
+            except UploadSyncError as exc:
+                item.problem = str(exc)
+            else:
+                if response is None:
+                    continue
+                result = FileUploadResult(item.file, response)
+                self.upload_callback(result)
+                outcomes[index] = result
+            del pending[index]
+
+    async def _check_pending(
+        self, outcomes: list[_Outcome], pending: dict[int, _PendingWrite], album_id: str | None
+    ) -> None:
+        """Share one paginated listing per check across all uncertain writes."""
+        logger.info("Checking destination for %d pending upload(s).", len(pending))
+        failures = iter(API_BACKOFF)
+        round_number = 0
+        while pending:
+            try:
+                remote = await self._api.list_uploads(album_id)
+            except (ClientError, TimeoutError, ValueError) as exc:
+                delay = next(failures, None)
+                if delay is None or (
+                    isinstance(exc, ClientResponseError) and exc.status in (401, 403)
+                ):
+                    raise UploadSyncError(
+                        "Could not verify pending uploads. Check the destination before you "
+                        "run the same command again to sync and resume."
+                    ) from exc
+                logger.warning(
+                    "Verification unavailable (%s). Retrying in %g seconds.",
+                    type(exc).__name__,
+                    max(delay, self.config.delay),
+                )
+                await asyncio.sleep(max(delay, self.config.delay))
+                continue
+
+            self._apply_listing(outcomes, pending, remote)
+            delays = (
+                _GATEWAY_VISIBILITY_DELAYS
+                if any(p.gateway for p in pending.values())
+                else _VISIBILITY_DELAYS
+            )
+            if not pending or round_number >= len(delays):
+                return
+            await asyncio.sleep(max(delays[round_number], self.config.delay))
+            round_number += 1
+
+    async def _second_round(
+        self, outcomes: list[_Outcome], pending: dict[int, _PendingWrite], album_id: str | None
+    ) -> dict[int, _PendingWrite]:
+        """Retry each eligible file at most once, on a different available node."""
+        # An empty listing cannot distinguish two files with overlapping names.
+        owners = Counter(
+            (name, item.file.size)
+            for item in outcomes
+            if item is not None
+            for name in {unquote(item.file.name), unquote(item.file.upload_name)}
+        )
+        eligible = [
+            i
+            for i, item in pending.items()
+            if not item.unsafe
+            and item.attempts < self.config.retries
+            and all(
+                owners[unquote(n), item.file.size] == 1
+                for n in {item.file.name, item.file.upload_name}
+            )
+        ]
+        width = self.config.concurrent_uploads
+        uncertain = {}
+        waited = False
+        for start in range(0, len(eligible), width):
+            servers = {}
+            for index in eligible[start : start + width]:
+                if index not in pending or pending[index].unsafe:
+                    continue
+                item = pending[index]
+                try:
+                    server = await self._request_upload_server(previous=item.server, quiet=True)
+                except NodeUnavailableError:
+                    return uncertain
+                except (ClientError, TimeoutError, RuntimeError, ValueError):
+                    logger.warning("No alternative upload server available for %s.", item.file.name)
+                    continue
+                if server.origin() != item.server.origin() and server not in self._cooldowns:
+                    servers[index] = server
+            if not servers:
+                continue
+
+            # Recheck immediately before each group of parallel writes. A late
+            # commit can become visible while another file is being retried.
+            if not waited:
+                await asyncio.sleep(max(_RECHECK_DELAY, self.config.delay))
+                waited = True
+            try:
+                remote = await self._api.list_uploads(album_id)
+            except (ClientError, TimeoutError, ValueError):
+                logger.warning("Destination check unavailable. Skipping remaining retries.")
+                break
+            self._apply_listing(outcomes, pending, remote)
+            accepted = [r for r in outcomes if isinstance(r, FileUploadResult) and r.result.success]
+            new_rows = [row for row in remote if row.id not in self._initial_ids]
+            if not self._initial_ids.issubset({row.id for row in remote}) or missing_uploads(
+                accepted, new_rows
+            ):
+                logger.warning("Destination listing changed. Skipping remaining retries.")
+                break
+            ready = {i: pending[i] for i in servers if i in pending and not pending[i].unsafe}
+            if not ready:
+                continue
+            logger.info("Retrying %d pending upload(s).", len(ready))
+            with progress.new_progress():
+                async with asyncio.TaskGroup() as tg:
+                    tasks = {}
+                    for index, item in ready.items():
+                        await self._sem.acquire()
+                        tasks[index] = tg.create_task(
+                            self._try_upload(
+                                item.file, album_id, previous=item, server=servers[index]
+                            )
+                        )
+            for index, task in tasks.items():
+                del pending[index]
+                result = task.result()
+                if result is not None:
+                    outcomes[index] = result
+                if isinstance(result, _PendingWrite):
+                    uncertain[index] = result
+        return uncertain
+
+    async def _recover_pending(self, outcomes: list[_Outcome], album_id: str | None) -> None:
+        pending = {i: item for i, item in enumerate(outcomes) if isinstance(item, _PendingWrite)}
+        if not pending:
+            return
+        async with asyncio.timeout(_RECOVERY_TIMEOUT):
+            await self._check_pending(outcomes, pending, album_id)
+        # A retry needs the baseline captured by the initial destination sync.
+        if pending and self._pending_names and not self._nodes_offline and not self._sync_error:
+            uncertain = await self._second_round(outcomes, pending, album_id)
+            if uncertain:
+                async with asyncio.timeout(_RECOVERY_TIMEOUT):
+                    await self._check_pending(outcomes, uncertain, album_id)
+
+        problems = [
+            item.problem or f"Could not confirm {item.file.name}."
+            for item in outcomes
+            if isinstance(item, _PendingWrite)
+        ]
+        if problems:
+            for problem in problems[1:]:
+                logger.warning("%s", problem)
+            raise UploadSyncError(
+                f"{problems[0]} No automatic resend left. Check the destination before resuming."
+            )
+
+    async def _upload(
+        self, upload: FileUpload, server: URL, *, previous: _PendingWrite | None = None
+    ) -> UploadResponse | _PendingWrite:
         """Track one outcome per file attempt, including chunked uploads."""
         info = await self._api.check()
-        for attempt in range(self.config.retries):
+        limit = min(self._api.chunk_size or info.chunkSize.max, info.chunkSize.max)
+        chunk_size = limit if upload.size > info.chunkSize.max else None
+        reduced_on = None
+        start = previous.attempts if previous else 0
+        stop = min(start + 1, self.config.retries) if previous else self.config.retries
+        if previous:
+            upload.uuid = str(uuid4())
+            if previous.chunk_size is not None:
+                chunk_size = min(previous.chunk_size, limit)
+        for attempt in range(start, stop):
             try:
-                if upload.size <= info.chunkSize.max:
+                if chunk_size is None:
                     result = await self._direct_upload(upload, server)
                 else:
-                    result = await self._chunked_upload(upload, server)
+                    result = await self._chunked_upload(upload, server, chunk_size)
 
             except FileUploadError as e:
                 cause = e.__cause__ or e
-                bad_gateway = is_bad_gateway(cause)
-                if bad_gateway:
-                    self._record_502(server)
+                status = cause.status if isinstance(cause, ClientResponseError) else None
+                detail = f"HTTP {status}" if status else type(cause).__name__
+                reason = None
+                if is_bad_gateway(cause):
+                    reason = "HTTP 502"
+                elif is_timeout(cause):
+                    reason = "Timeout"
+                if reason:
+                    self._record_failure(server, reason)
                 else:
-                    self._consecutive_502s.pop(server, None)
-                if attempt < self.config.retries - 1:
-                    msg = f"{cause} (attempt {attempt + 1}/{self.config.retries})"
-                    logger.error(msg, extra=UPLOAD_DETAIL)
+                    self._failures.pop(server, None)
+                # A chunk by itself cannot create an album entry. Only a direct
+                # upload or finish_chunks can commit before the response is lost.
+                can_commit = chunk_size is None or e.payload_size is None
+                early_rejection = e.incomplete_body and status in (502, 503)
+                if can_commit and may_have_committed(cause) and not early_rejection:
+                    logger.warning(
+                        "Pending confirmation: %s (%s, %s).", upload.name, detail, server.host
+                    )
+                    return _PendingWrite(
+                        upload, status in (502, 503), server, attempt + 1, chunk_size
+                    )
+                if attempt < stop - 1:
+                    logger.error(
+                        "%s (%s, %s, attempt %d/%d)",
+                        upload.name,
+                        detail,
+                        server.host,
+                        attempt + 1,
+                        self.config.retries,
+                        extra=UPLOAD_DETAIL,
+                    )
                     await asyncio.sleep(self.config.delay)
-                    if bad_gateway:
-                        server = await self._request_upload_server(previous=server)
+                    if reason:
+                        server = await self._request_upload_server(previous=server, reason=reason)
+                        if chunk_size is not None:
+                            upload.uuid = str(uuid4())
+                    elif is_payload_too_large(cause):
+                        smaller = _smaller_chunk_size(e.payload_size, chunk_size, limit)
+                        if smaller is None or reduced_on == server:
+                            server = await self._request_upload_server(
+                                previous=server, reason="HTTP 413"
+                            )
+                        if smaller is not None:
+                            chunk_size = smaller
+                            reduced_on = server
+                        # Never combine chunks from different attempts or sizes.
+                        upload.uuid = str(uuid4())
+                        logger.debug(
+                            "HTTP 413: restarting %s from byte zero (%s)",
+                            upload.name,
+                            f"{chunk_size} bytes per chunk" if chunk_size else "direct upload",
+                        )
                     continue
 
-                msg = f"Skipping upload of '{upload.path}' after {self.config.retries} failed attempt(s) ({str(cause)[:40]}"
-                logger.error(msg, exc_info=cause)
+                logger.error(
+                    "Skipping upload of '%s' after %d failed attempt(s) (%s, %s).",
+                    upload.name,
+                    stop,
+                    detail,
+                    server.host,
+                )
             else:
-                self._consecutive_502s.pop(server, None)
-                self._cooldowns.pop(server, None)
+                self._failures.pop(server, None)
+                if self._cooldowns.pop(server, None) is not None and self.cooldown_dir is not None:
+                    cooldown.update(self.cooldown_dir, server, active=False)
                 return result
 
         return _failed_upload(upload)
 
-    async def _request_upload_server(self, *, previous: URL | None = None) -> URL:
+    async def _lookup_node(self) -> NodeResponse:
+        # Healthy lookups run in parallel. Only one task probes a stalled API.
+        while True:
+            await self._nodes_ready.wait()
+            if self._nodes_offline:
+                raise NodeUnavailableError
+            try:
+                return await self._api.node()
+            except (TimeoutError, ClientConnectionError, ClientResponseError) as exc:
+                if isinstance(exc, ClientResponseError) and not is_timeout(exc):
+                    raise
+                if not self._nodes_ready.is_set():
+                    continue
+                if self._nodes_offline:
+                    raise NodeUnavailableError from exc
+                self._nodes_ready.clear()
+                break
+
+        logger.warning(
+            "Upload server lookup unavailable. Pausing queue and retrying automatically."
+        )
+        try:
+            for delay in API_BACKOFF:
+                await asyncio.sleep(max(delay, self.config.delay))
+                try:
+                    node = await self._api.node()
+                except (
+                    TimeoutError,
+                    ClientConnectionError,
+                    ClientPayloadError,
+                    ClientResponseError,
+                ) as exc:
+                    if isinstance(exc, ClientResponseError) and exc.status not in (
+                        408,
+                        500,
+                        502,
+                        503,
+                        504,
+                    ):
+                        raise
+                    logger.debug("Upload server lookup still unavailable (%s)", type(exc).__name__)
+                    continue
+                logger.info("Upload server lookup restored. Resuming queue.")
+                return node
+            self._nodes_offline = True
+            raise NodeUnavailableError
+        finally:
+            self._nodes_ready.set()
+
+    async def _request_upload_server(
+        self, *, previous: URL | None = None, reason: str = "HTTP 502", quiet: bool = False
+    ) -> URL:
         candidates = []
         for attempt in range(1, _NODE_ATTEMPTS + 1):
             try:
-                node_response = await self._api.node()
+                node_response = await self._lookup_node()
             except (
                 ClientConnectionError,
                 ClientPayloadError,
@@ -177,6 +559,13 @@ class BunkrUploader(ApiProxy):
                 raise RuntimeError("Unable to get server to upload")
 
             server = node_response.url.with_path("/api/")
+            if self.cooldown_dir is not None and server not in self._cooldowns:
+                remaining = cooldown.remaining(self.cooldown_dir, server)
+                if remaining:
+                    self._cooldowns[server] = monotonic() + remaining
+                    logger.debug(
+                        "Restored cooldown for %s (%d seconds left)", server.host, remaining
+                    )
             if self._cooldowns.get(server, 0) <= monotonic():
                 self._cooldowns.pop(server, None)
                 if server != previous:
@@ -189,14 +578,19 @@ class BunkrUploader(ApiProxy):
             if server in self._cooldowns:
                 logger.debug("No server outside cooldown available. Trying %s", server)
 
+        if quiet:
+            return server
         if server == previous:
             logger.warning(
-                "No alternative server returned after HTTP 502. Retrying %s",
+                "No alternative server returned after %s. Retrying %s",
+                reason,
                 server,
                 extra=UPLOAD_DETAIL,
             )
         elif previous is not None:
-            logger.info("HTTP 502: switching from %s to %s", previous, server, extra=UPLOAD_DETAIL)
+            logger.info(
+                "%s: switching from %s to %s", reason, previous, server, extra=UPLOAD_DETAIL
+            )
             logger.info("server = %r", server)
         return server
 
@@ -260,6 +654,18 @@ class BunkrUploader(ApiProxy):
 
         pending = pending_uploads(files, remote)
         files_to_upload = await asyncio.to_thread(deduplicate_uploads, files, pending)
+        # A stopped uncertain write may still be unnamed on the next run.
+        unnamed_sizes = {entry.size for entry in remote if not (entry.original or entry.name)}
+        if any(file.size in unnamed_sizes for file in files_to_upload):
+            raise UploadSyncError(
+                "An unnamed destination entry could match a pending file. "
+                "Check the destination before resuming. No files sent."
+            )
+        self._initial_ids = {entry.id for entry in remote}
+        self._claimed_ids.clear()
+        self._pending_names = Counter(
+            (name, f.size) for f in files_to_upload for name in {f.name, f.upload_name}
+        )
         duplicates = len(pending) - len(files_to_upload)
         logger.info(
             "Sync %s | Skipped: %d | To upload: %d%s",
@@ -289,31 +695,86 @@ class BunkrUploader(ApiProxy):
         if not files_to_upload:
             return []
 
-        tasks: list[asyncio.Task[FileUploadResult]] = []
+        self._nodes_offline = False
+        self._sync_error = None
+        tasks: list[asyncio.Task[_Outcome]] = []
         with progress.new_progress():
             async with asyncio.TaskGroup() as tg:
                 for file in files_to_upload:
                     _ = await self._sem.acquire()
+                    if self._nodes_offline or self._sync_error:
+                        self._sem.release()
+                        break
                     task = tg.create_task(self._try_upload(file, album_id))
                     tasks.append(task)
 
-        return [task.result() for task in tasks]
+        outcomes = [task.result() for task in tasks]
+        interrupted = len(tasks) < len(files_to_upload) or any(r is None for r in outcomes)
+        try:
+            await self._recover_pending(outcomes, album_id)
+        except TimeoutError:
+            self._sync_error = UploadSyncError(
+                "Verification timed out. Check the destination before resuming."
+            )
+        except UploadSyncError as exc:
+            self._sync_error = exc
+
+        results = [r for r in outcomes if isinstance(r, FileUploadResult)]
+        if self._sync_error or self._nodes_offline:
+            log_results(results)
+            logger.warning(
+                "Batch %s | Accepted: %d | Failed: %d | Pending: %d",
+                "interrupted" if interrupted else "completed",
+                sum(r.result.success for r in results),
+                sum(not r.result.success for r in results),
+                len(files_to_upload) - len(results),
+            )
+            await self.verify(results)
+        if self._sync_error:
+            raise self._sync_error
+        if self._nodes_offline:
+            raise NodeUnavailableError(
+                "Upload server lookup still unavailable. Stopped with files pending. "
+                "Run the same command again to sync and resume."
+            )
+        return results
 
     async def verify(self, results: list[FileUploadResult]) -> bool:
-        return await verify_uploads(self._api, results)
+        return await verify_uploads(self._api, results, initial_ids=self._initial_ids)
 
-    async def _try_upload(self, upload: FileUpload, album_id: str | None) -> FileUploadResult:
+    async def _try_upload(
+        self,
+        upload: FileUpload,
+        album_id: str | None,
+        *,
+        previous: _PendingWrite | None = None,
+        server: URL | None = None,
+    ) -> _Outcome:
         upload.album_id = album_id
         try:
-            server = await self._request_upload_server()
+            if server is None:
+                server = await self._request_upload_server()
             logger.info("server = %r", server)
-            response = await self._upload(upload, server)
+            if previous is None:
+                response = await self._upload(upload, server)
+            else:
+                response = await self._upload(upload, server, previous=previous)
+        except NodeUnavailableError:
+            return None
+        except UploadSyncError as exc:
+            self._sync_error = exc
+            return None
         except Exception:
             logger.exception(f"Upload of '{upload.path}' failed")
             response = _failed_upload(upload)
         finally:
             self._sem.release()
 
+        if isinstance(response, _PendingWrite):
+            return response
+        if previous is not None and not response.success:
+            # A rejected retry says nothing about the original uncertain write.
+            return previous
         result = FileUploadResult(upload, response)
         self.upload_callback(result)
         return result
@@ -350,5 +811,5 @@ async def _iter_chunked(upload: FileUpload, chunk_size: int) -> AsyncGenerator[C
     async with aio.open(upload.path, mode="rb") as fp:
         while data := await fp.read(chunk_size):
             offset = chunk_size * index
-            yield Chunk(data, index, n_chunks, offset)
+            yield Chunk(data, index, n_chunks, offset, chunk_size)
             index += 1

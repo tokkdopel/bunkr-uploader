@@ -10,6 +10,8 @@ from urllib.parse import unquote
 
 from aiohttp import ClientError
 
+from bunkr.api.errors import UploadSyncError
+
 if TYPE_CHECKING:
     from bunkr.api import BunkrAPI
     from bunkr.api.responses import ListedUpload
@@ -19,9 +21,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def matches_upload(upload: FileUpload, entry: ListedUpload) -> bool:
+    """Check a single destination entry after a potentially committed write."""
+    name = entry.original or entry.name
+    if not name or entry.size != upload.size:
+        return False
+    names = (upload.name, upload.upload_name)
+    return name in names or unquote(name) in names
+
+
 def pending_uploads(files: tuple[FileUpload, ...], remote: list[ListedUpload]) -> list[FileUpload]:
     """Subtract the destination's name/size pairs, preserving local upload order."""
-    local_names = {(f.name, f.size) for f in files}
+    local_names = {(name, f.size) for f in files for name in {f.name, f.upload_name}}
     existing = Counter()
     for entry in remote:
         name = entry.original or entry.name
@@ -54,18 +65,36 @@ def deduplicate_uploads(
 
     pending_paths = {file.path for file in pending}
     matched = (file for file in files if file.path not in pending_paths)
+    matched_digests = defaultdict(set)
     seen = {}
     unique = []
     # A local copy that already matches the album may sort after a new filename.
     for file in chain(matched, pending):
         if file.size in candidates:
+            is_pending = file.path in pending_paths
+            names = {file.name, file.upload_name}
             try:
                 with file.path.open("rb") as source:
                     digest = hashlib.file_digest(source, "sha256").digest()
             except OSError:
-                # Never discard an upload based on size alone.
+                digest = None
                 logger.warning("Could not check %s for duplicate content", file.name)
+            # Sync assigned matching rows in scan order. A partial group of
+            # homonyms is safe only when the local copies are interchangeable.
+            if not is_pending:
+                for name in names:
+                    matched_digests[name, file.size].add(digest)
+                    matched_digests[unquote(name), file.size].add(digest)
             else:
+                for name in names:
+                    matches = matched_digests.get((name, file.size))
+                    if matches and (digest is None or matches != {digest}):
+                        raise UploadSyncError(
+                            f"Cannot resume {file.name}: same name and size but uncertain "
+                            "content. Check the destination and rename the missing file. "
+                            "No files sent."
+                        )
+            if digest is not None:
                 key = (file.size, digest)
                 if key in seen:
                     if file.path in pending_paths:
@@ -83,27 +112,46 @@ def missing_uploads(
     results: list[FileUploadResult], remote: list[ListedUpload]
 ) -> list[FileUploadResult]:
     """Match each remote file at most once, preferring the returned /f/ identifier."""
+    missing, _ = _match_uploads(results, remote)
+    return missing
+
+
+def _match_uploads(
+    results: list[FileUploadResult], remote: list[ListedUpload]
+) -> tuple[list[FileUploadResult], set[int]]:
+    local_names = {
+        (name, r.file.size) for r in results for name in {r.file.name, r.file.upload_name}
+    }
+    by_id = {file.id: file for file in remote}
     by_slug = {file.slug: file for file in remote if file.slug}
     by_name = defaultdict(list)
     for file in remote:
         for name in {file.original, file.name}:
             if name:
-                by_name[unquote(name), file.size].append(file)
+                key = name if (name, file.size) in local_names else unquote(name)
+                by_name[key, file.size].append(file)
 
     used = set()
     missing = []
     for result in results:
         upload = result.file
+        if not result.result.files:
+            missing.append(result)
+            continue
         response = result.result.files[0]
         url = response.url
         slug = url.name if url and url.path.startswith("/f/") else None
-        match = by_slug.get(slug) if slug else None
-        if not match:
+        match = (
+            by_id.get(response.recovered_id)
+            if response.recovered_id is not None
+            else by_slug.get(slug)
+        )
+        if not match and response.recovered_id is None:
             # Some listings omit the slug. A name match must never override a different slug.
             match = next(
                 (
                     file
-                    for name in (response.name, upload.upload_name)
+                    for name in (response.name, upload.name, upload.upload_name)
                     for file in by_name.get((name, upload.size), ())
                     if file.id not in used and not (slug and file.slug)
                 ),
@@ -113,10 +161,12 @@ def missing_uploads(
             used.add(match.id)
         else:
             missing.append(result)
-    return missing
+    return missing, used
 
 
-async def verify_uploads(api: BunkrAPI, results: list[FileUploadResult]) -> bool:
+async def verify_uploads(
+    api: BunkrAPI, results: list[FileUploadResult], *, initial_ids: set[int] | None = None
+) -> bool:
     """Check accepted uploads without retrying any writes or changing album membership."""
     accepted = [result for result in results if result.result.success]
     if not accepted:
@@ -124,7 +174,9 @@ async def verify_uploads(api: BunkrAPI, results: list[FileUploadResult]) -> bool
 
     album_id = accepted[0].file.album_id
     destination = f"album {album_id}" if album_id else "unassigned uploads"
+    names = {(name, r.file.size) for r in accepted for name in {r.file.name, r.file.upload_name}}
     missing = accepted
+    extra = set()
     for attempt in range(2):
         if attempt:
             # Newly accepted uploads may take a moment to appear in the listing.
@@ -136,7 +188,17 @@ async def verify_uploads(api: BunkrAPI, results: list[FileUploadResult]) -> bool
                 logger.error("Verification incomplete for %s (%s)", destination, type(exc).__name__)
                 return False
         else:
-            missing = missing_uploads(accepted, remote)
+            if initial_ids is not None:
+                remote = [row for row in remote if row.id not in initial_ids]
+            missing, used = _match_uploads(accepted, remote)
+            if initial_ids is not None:
+                extra = {
+                    row.id
+                    for row in remote
+                    if row.id not in used
+                    and (name := row.original or row.name)
+                    and ((name, row.size) in names or (unquote(name), row.size) in names)
+                }
             if not missing:
                 break
 
@@ -149,4 +211,6 @@ async def verify_uploads(api: BunkrAPI, results: list[FileUploadResult]) -> bool
         len(accepted),
         len(missing),
     )
-    return not missing
+    if extra:
+        logger.warning("Possible duplicates: %d additional matching destination IDs.", len(extra))
+    return not missing and not extra

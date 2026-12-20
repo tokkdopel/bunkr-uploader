@@ -80,18 +80,22 @@ async def setup_logger() -> AsyncGenerator[Callable[[object], None]]:
             logger.addHandler(handler)
             cleanup.callback(logger.removeHandler, handler)
         async with asyncio.TaskGroup() as tg:
-            write_lock = asyncio.Lock()
+            queue: asyncio.Queue[object] = asyncio.Queue()
+            stop = object()
 
             def append_result(result: object) -> None:
                 with jsonl_path.open("a", encoding="utf8") as file_io:
                     file_io.write(f"{result!s}\n")
 
-            async def save_result(result: object) -> None:
-                # Concurrent appends can overwrite each other on Windows.
-                async with write_lock:
+            async def save_results() -> None:
+                # A single writer keeps concurrent Windows appends in order.
+                while (result := await queue.get()) is not stop:
                     await asyncio.to_thread(append_result, result)
 
-            def write_jsonl(result: object) -> None:
-                tg.create_task(save_result(result))
-
-            yield write_jsonl
+            writer = tg.create_task(save_results())
+            try:
+                yield queue.put_nowait
+            finally:
+                # Drain accepted records before TaskGroup sees a CLI error or cancellation.
+                queue.put_nowait(stop)
+                await writer
