@@ -47,6 +47,25 @@ def frame(display):
 
 
 class DashboardTests(unittest.TestCase):
+    def test_rejections_fit_both_panel_sizes_and_do_not_advance_the_batch(self):
+        for width, height, count, label in [
+            (120, 30, 1, "Rejected"),
+            (80, 20, 1, "Rejected"),
+            (80, 20, 1234, "Rej"),
+            (60, 12, 1, "Rejected"),
+            (36, 9, 1, "Rej"),
+            (32, 6, 1, "Rejected"),
+        ]:
+            with (
+                self.subTest(width=width, count=count),
+                patch.object(progress, "CONSOLE", terminal(width, height)),
+                progress.new_progress(2, "Demo", 0, rejected=count),
+            ):
+                screen = frame(progress._progress.get())
+                self.assertIn(f"{label} {count}", screen)
+                self.assertIn("0/2", screen)
+                self.assertLessEqual(len(screen.splitlines()), height)
+
     def test_countdown_updates_without_sleep_and_clears_on_next_phase(self):
         console = terminal(width=32, height=6)
         with (

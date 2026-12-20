@@ -64,6 +64,9 @@ doesn't exist. By default, it reads only files directly inside the folder.
 bunkr upload -n "Summer trip" "D:\Photos\Summer trip"
 ```
 
+To target an existing album by its numeric dashboard ID, replace `-n "Summer trip"`
+with `-a 123456`. If the ID is missing from your account, the upload stops.
+
 **Include subfolders** in the same album with `--recurse`. This example runs
 two uploads at a time and waits three seconds between failed attempts.
 
@@ -80,7 +83,8 @@ file from the beginning with chunks up to half the rejected size, capped at
 If the server rejects the smaller chunks too, the uploader requests another
 server. It also requests another server if the rejection occurs on a short
 final chunk or during finalization. Each restart counts toward `--retries`.
-The service's maximum file size still applies.
+Files above the service's maximum size count as `Rejected`. The final summary
+lists their names and sizes alongside the limit.
 
 ### Timeouts and resuming a batch
 
@@ -164,8 +168,8 @@ is unavailable, cooldowns still work in memory for the current run.
 
 Run the same command again to resume an interrupted batch or add files to an album.
 
-Before sending any files, the uploader reads the destination's file list. With
-`-n` it checks only that album. Without `-n` it checks only files without an album.
+Before sending any files, the uploader checks only the album selected with
+`-n` or `-a`. Without either option, it checks only files without an album.
 It never uses a local log to decide what to skip. If the listing fails twice, the
 command exits with status 1 before sending any files. It also stops if an
 unnamed destination entry has the same size as a pending file. Wait for the
@@ -220,6 +224,7 @@ in the current working directory. Folder uploads skip these files and
 | --- | --- | --- |
 | `-t`, `--token` | Bunkr API token | `BUNKR_TOKEN` environment variable |
 | `-n`, `--album` | Album name | No album |
+| `-a`, `--album-id` | Existing album ID, mutually exclusive with `-n` | Unset |
 | `--public`, `--no-public` | Enable or disable the public link and public listing for new albums. | Enabled |
 | `--recurse` | Include files in subfolders | Off |
 | `-c`, `--concurrent-uploads` | Number of parallel uploads (1–50) | 2 |

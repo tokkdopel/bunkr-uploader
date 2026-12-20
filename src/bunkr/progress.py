@@ -70,10 +70,11 @@ class _Event:
 class UploadProgress(Progress):
     """One live display per batch, including destination checks and retries."""
 
-    def __init__(self, total: int, album: str, skipped: int):
+    def __init__(self, total: int, album: str, skipped: int, rejected: int = 0):
         self.total = total
         self.album = album
         self.skipped = skipped
+        self.rejected = rejected
         self.phase = "Uploading"
         self.detail = ""
         self.deadline: float | None = None
@@ -232,6 +233,9 @@ class UploadProgress(Progress):
                 if detail:
                     yield _line(detail, "bold yellow")
             available = height - int(bool(self.total)) - int(bool(detail))
+            if self.rejected and available > 0:
+                yield _line(f"Rejected {self.rejected}", "yellow")
+                available -= 1
             if tasks and available > 0:
                 yield self._transfers(tasks[:available], width)
             return
@@ -250,21 +254,27 @@ class UploadProgress(Progress):
             ("Pending", "Wait", pending_count, "yellow"),
             ("Failed", "Fail", failed, "red"),
             ("Skipped", "Skip", self.skipped, "bright_black"),
+            ("Rejected", "Rej", self.rejected, "yellow"),
         ]
         title = _line("BUNKR", "bold cyan")
         title.append(_line(f"  /  {self.album}", "bold white"))
         title.truncate(width - 6, overflow="ellipsis")
         if expanded:
+            clock = f"Elapsed  {elapsed // 60:02d}:{elapsed % 60:02d}"
+            column_width = (width - 6 - len(clock)) // len(stats)
             summary = Table.grid(expand=True)
             for _ in stats:
                 summary.add_column(ratio=1, no_wrap=True)
             summary.add_column(justify="right", no_wrap=True)
             summary.add_row(
                 *(
-                    Text.assemble((f"{name} ", style), (str(count), "bold"))
-                    for name, _, count, style in stats
+                    Text.assemble(
+                        (name if len(f"{name} {count}") < column_width else short, style),
+                        (f" {count}", "bold"),
+                    )
+                    for name, short, count, style in stats
                 ),
-                _line(f"Elapsed  {elapsed // 60:02d}:{elapsed % 60:02d}", "cyan"),
+                _line(clock, "cyan"),
             )
             yield Panel(
                 Group(header, Text(), summary), title=title, padding=(1, 2), border_style="blue"
@@ -282,10 +292,15 @@ class UploadProgress(Progress):
             return
 
         counts = Text()
+        compact = len("  ".join(f"{name} {count}" for name, _, count, _ in stats)) > width - 4
+        tiny = len(" ".join(f"{short} {count}" for _, short, count, _ in stats)) > width - 4
         for name, short, count, style in stats:
             if counts:
-                counts.append("  ")
-            counts.append(f"{name if width >= 60 else short} ", style)
+                counts.append(" " if compact else "  ")
+            caption = short if compact else name
+            if tiny:
+                caption = short[:2]
+            counts.append(f"{caption} ", style)
             counts.append(str(count))
         content = [header, counts]
         if detail:
@@ -359,8 +374,10 @@ def resolved(file: "FileUpload", success: bool) -> None:
 
 
 @contextlib.contextmanager
-def new_progress(total: int = 0, album: str = "", skipped: int = 0) -> Generator[None]:
-    uploads = UploadProgress(total, album, skipped)
+def new_progress(
+    total: int = 0, album: str = "", skipped: int = 0, *, rejected: int = 0
+) -> Generator[None]:
+    uploads = UploadProgress(total, album, skipped, rejected)
     token = _progress.set(uploads)
     try:
         with uploads:

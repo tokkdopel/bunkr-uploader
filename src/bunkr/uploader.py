@@ -5,6 +5,7 @@ import dataclasses
 import datetime  # noqa: TC003
 import logging
 from collections import Counter
+from contextlib import aclosing
 from time import monotonic
 from typing import TYPE_CHECKING, ClassVar, Self
 from urllib.parse import unquote
@@ -43,7 +44,7 @@ if TYPE_CHECKING:
 
     from yarl import URL
 
-    from bunkr.api.responses import ListedUpload
+    from bunkr.api.responses import Album, ListedUpload
     from bunkr.config import Config
 
 
@@ -128,6 +129,8 @@ class BunkrUploader(ApiProxy):
     _nodes_ready: asyncio.Event = dataclasses.field(init=False, default_factory=asyncio.Event)
     _nodes_offline: bool = dataclasses.field(init=False, default=False)
     _initial_ids: set[int] = dataclasses.field(init=False, default_factory=set)
+    _oversized: dict[Path, int] = dataclasses.field(init=False, default_factory=dict)
+    _size_limit: int = dataclasses.field(init=False, default=0)
     _claimed_ids: set[int] = dataclasses.field(init=False, default_factory=set)
     _pending_names: Counter[tuple[str, int]] = dataclasses.field(
         init=False, default_factory=Counter
@@ -660,17 +663,21 @@ class BunkrUploader(ApiProxy):
             logger.info("server = %r", server, extra=UPLOAD_DETAIL)
         return server
 
-    async def _get_album_id(self, album_name: str) -> int:
-        album_name_ci = album_name.casefold()
-        iter_albums = self._api.iter_albums()
-        try:
-            async for albums in iter_albums:
+    async def _find_album(self, selector: str | int) -> Album | None:
+        by_name = isinstance(selector, str)
+        target = selector.casefold() if by_name else selector
+        async with aclosing(self._api.iter_albums()) as pages:
+            async for albums in pages:
                 for album in albums:
-                    if album.name.casefold() == album_name_ci:
-                        return album.id
-        finally:
-            await iter_albums.aclose()
+                    key = album.name.casefold() if by_name else album.id
+                    if key == target:
+                        return album
+        return None
 
+    async def _get_album_id(self, album_name: str) -> int:
+        existing = await self._find_album(album_name)
+        if existing is not None:
+            return existing.id
         logger.info(f"Album '{album_name}' does not exist, creating")
         # The dashboard uses "download" for public listing and "public" for the album link.
         album = await self._api.create_album(
@@ -681,10 +688,21 @@ class BunkrUploader(ApiProxy):
         )
         return album.id
 
+    def log_rejections(self) -> None:
+        if not self._oversized:
+            return
+        logger.warning(
+            "Rejected: %d | File size limit: %s B", len(self._oversized), f"{self._size_limit:,}"
+        )
+        for path, size in sorted(self._oversized.items()):
+            logger.warning("Too large: %s (%s B)", path, f"{size:,}")
+
     async def _prepare_uploads(self, path: Path, *, recurse: bool) -> tuple[FileUpload, ...]:
+        self._oversized.clear()
         files = await asyncio.to_thread(_get_files, path, recurse=recurse)
         info = await self._api.check()
-        human_max_size = info.maxSize.human_readable(decimal=True)
+        self._size_limit = info.maxSize
+        root = path.parent if files == [path] else path
 
         async def _prepare_upload(path: Path) -> FileUpload | None:
             try:
@@ -694,9 +712,8 @@ class BunkrUploader(ApiProxy):
 
                 size = (await asyncio.to_thread(path.stat)).st_size
 
-                if size > info.maxSize:
-                    msg = f"File '{path}' ({size:,} B) is bigger than max file size: {info.maxSize:,} B ({human_max_size})"
-                    logger.error(msg)
+                if size > self._size_limit:
+                    self._oversized[path.relative_to(root)] = size
                     return
 
                 upload = await asyncio.to_thread(FileUpload.create, path, size)
@@ -740,11 +757,12 @@ class BunkrUploader(ApiProxy):
         )
         duplicates = len(pending) - len(files_to_upload)
         logger.info(
-            "Sync %s | Skipped: %d | To upload: %d%s",
+            "Sync %s | Skipped: %d | To upload: %d%s%s",
             destination,
             len(files) - len(files_to_upload),
             len(files_to_upload),
             f" | Local duplicates: {duplicates}" if duplicates else "",
+            f" | Rejected: {len(self._oversized)}" if self._oversized else "",
         )
         return files_to_upload
 
@@ -754,13 +772,25 @@ class BunkrUploader(ApiProxy):
         """Send only missing files and return results for attempted uploads."""
         files = await self._prepare_uploads(path, recurse=recurse)
         if not files:
-            logger.error("No files left to upload")
+            if not self._oversized:
+                logger.error("No files left to upload")
             return []
 
         album_id = None
         album = album or self.config.album
-        if album:
+        if self.config.album_id is not None:
+            if album is not None:
+                raise UploadSyncError("Choose an album by name or ID, not both. No files sent.")
+            existing = await self._find_album(self.config.album_id)
+            if existing is None:
+                raise UploadSyncError(
+                    f"Album ID {self.config.album_id} not found in your account. No files sent."
+                )
+            album_id = str(existing.id)
+            album = existing.name or f"Album {album_id}"
+        elif album:
             album_id = str(await self._get_album_id(album))
+        if album_id is not None:
             logger.debug(f"album id: '{album_id}'")
 
         files_to_upload = await self._sync_uploads(files, album_id)
@@ -771,7 +801,10 @@ class BunkrUploader(ApiProxy):
         self._sync_error = None
         tasks: list[asyncio.Task[_Outcome]] = []
         with progress.new_progress(
-            len(files_to_upload), album or "Unassigned uploads", len(files) - len(files_to_upload)
+            len(files_to_upload),
+            album or "Unassigned uploads",
+            len(files) - len(files_to_upload),
+            rejected=len(self._oversized),
         ):
             async with asyncio.TaskGroup() as tg:
                 for file in files_to_upload:

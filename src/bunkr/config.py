@@ -1,7 +1,7 @@
 from typing import Annotated
 
 from cyclopts import Parameter
-from pydantic import BaseModel, ByteSize, Field
+from pydantic import BaseModel, ByteSize, Field, ValidationInfo, field_validator
 
 
 class Config(BaseModel, defer_build=True):
@@ -10,6 +10,9 @@ class Config(BaseModel, defer_build=True):
 
     album: Annotated[str | None, Parameter(alias="-n")] = None
     "Name to use for album. If an album with this name already exists, add the files to that album"
+
+    album_id: Annotated[int | None, Parameter(alias="-a")] = Field(default=None, gt=0)
+    "Numeric ID of an existing album in your account. Use instead of --album."
 
     concurrent_uploads: Annotated[int, Parameter(alias="-c")] = Field(2, gt=0, le=50)
     "Maximum parallel uploads to do at once"
@@ -28,3 +31,15 @@ class Config(BaseModel, defer_build=True):
 
     delay: float = Field(default=1.0, ge=0)
     "How many seconds to wait in between failed upload attempts"
+
+    @field_validator("album_id", mode="before")
+    @classmethod
+    def validate_album_id(cls, value: object, info: ValidationInfo) -> object:
+        if value is None:
+            return None
+        if info.data.get("album") is not None:
+            raise ValueError("Choose either --album (-n) or --album-id (-a).")
+        digits = str(value)
+        if not digits.isascii() or not digits.isdecimal():
+            raise ValueError("Album ID must be a positive integer.")
+        return value

@@ -27,9 +27,12 @@ async def _upload(path: Path, recurse: bool, config: Config) -> None:
             async with BunkrUploader(
                 config, upload_callback=json_logger, cooldown_dir=cache_directory()
             ) as client:
-                results = await client.upload(path, recurse=recurse)
-                log_results(results)
-                verified = await client.verify(results)
+                try:
+                    results = await client.upload(path, recurse=recurse)
+                    log_results(results)
+                    verified = await client.verify(results)
+                finally:
+                    client.log_rejections()
         except (UploadSyncError, NodeUnavailableError) as exc:
             logger.error("%s", exc)
             raise SystemExit(1) from None
