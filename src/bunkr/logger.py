@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from rich.console import Console
 from rich.logging import RichHandler
+from rich.text import Text
 from rich.theme import Theme
 
 if TYPE_CHECKING:
@@ -87,10 +88,13 @@ async def setup_logger() -> AsyncGenerator[Callable[[object], None]]:
                 with jsonl_path.open("a", encoding="utf8") as file_io:
                     file_io.write(f"{result!s}\n")
 
-            async def save_results() -> None:
+            async def save_results() -> int:
                 # A single writer keeps concurrent Windows appends in order.
+                count = 0
                 while (result := await queue.get()) is not stop:
                     await asyncio.to_thread(append_result, result)
+                    count += 1
+                return count
 
             writer = tg.create_task(save_results())
             try:
@@ -98,4 +102,8 @@ async def setup_logger() -> AsyncGenerator[Callable[[object], None]]:
             finally:
                 # Drain accepted records before TaskGroup sees a CLI error or cancellation.
                 queue.put_nowait(stop)
-                await writer
+                count = await writer
+                if CONSOLE.is_interactive and count > 1:
+                    with contextlib.suppress(OSError):
+                        path = Path(log_folder.name) / jsonl_path.name
+                        CONSOLE.print(Text.assemble(("Results  ", "cyan"), str(path)))

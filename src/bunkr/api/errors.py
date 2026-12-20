@@ -29,9 +29,13 @@ def is_timeout(error: BaseException | None) -> bool:
     )
 
 
+def connection_setup_failed(error: BaseException | None) -> bool:
+    """Only a failure before connecting rules out sending any request bytes."""
+    return isinstance(error, (ClientConnectorError, ConnectionTimeoutError))
+
+
 def may_have_committed(error: BaseException) -> bool:
-    """A failed connection setup cannot have sent the request body."""
-    if isinstance(error, (ClientConnectorError, ConnectionTimeoutError)):
+    if connection_setup_failed(error):
         return False
     if isinstance(error, ClientResponseError):
         return isinstance(error, ContentTypeError) or error.status == 408 or error.status >= 500

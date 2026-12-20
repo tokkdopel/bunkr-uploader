@@ -1,12 +1,14 @@
 import asyncio
 import tempfile
 import unittest
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from aiohttp import web
+from aiohttp import SocketTimeoutError, web
 from aiohttp.test_utils import TestServer
+from rich.console import Console
 
 from bunkr import progress
 from bunkr.api import BunkrAPI
@@ -114,6 +116,47 @@ class PayloadTooLargeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.success)
         self.assertEqual(self.requests[0]["kind"], "direct")
         self.check_restart(self.requests[1:], b"abcdefg", 3, self.first)
+        self.node.assert_not_awaited()
+
+    async def test_lost_ack_never_appends_the_same_chunk_twice_with_or_without_panel(self):
+        data = bytes(range(13))
+        request = BunkrAPI._request_json
+
+        async def lose_first_ack(api, *args, **kwargs):
+            reply = await request(api, *args, **kwargs)
+            if len(self.requests) == 1:
+                # The local server already stored the bytes. Only the reply was lost.
+                raise SocketTimeoutError()
+            return reply
+
+        for interactive in (False, True):
+            console = Console(
+                file=StringIO(), force_terminal=interactive, _environ={"TERM": "xterm"}
+            )
+            self.requests.clear()
+            with (
+                self.subTest(panel=interactive),
+                patch.object(progress, "CONSOLE", console),
+                progress.new_progress(1, "Demo"),
+                patch.object(BunkrAPI, "_request_json", lose_first_ack),
+                self.assertLogs("bunkr.uploader", "ERROR"),
+            ):
+                self.assertEqual(progress._progress.get().disable, not interactive)
+                self.assertTrue((await self.send(data)).success)
+                *chunks, finish = self.requests
+                assembled = b"".join(c["data"] for c in chunks if c["uuid"] == finish["uuid"])
+                self.assertEqual(assembled, data)
+                self.assertNotEqual(chunks[0]["uuid"], finish["uuid"])
+                self.check_restart(self.requests[1:], data, 8, self.second)
+
+    async def test_lost_second_chunk_ack_restarts_even_on_same_server(self):
+        data = bytes(range(19))
+        self.statuses = {2: 503}
+        with self.assertLogs("bunkr.uploader", "ERROR"):
+            result = await self.send(data)
+        self.assertTrue(result.success)
+        self.assertNotEqual(self.requests[1]["uuid"], self.requests[2]["uuid"])
+        self.check_restart(self.requests[2:], data, 8, self.first)
         self.node.assert_not_awaited()
 
     async def test_second_chunk_rejection_restarts_with_fresh_uuid(self):

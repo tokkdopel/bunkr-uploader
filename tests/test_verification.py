@@ -42,6 +42,77 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("success: True, url: https://example.test/f/1", logs.output[0])
         self.assertIn("Present: 0/1 | Missing: 1", logs.output[-1])
 
+    @patch("bunkr.verification.asyncio.sleep")
+    async def test_cli_reports_wrong_size_separately_and_exits_without_resending(self, sleep):
+        results = [accepted(i) for i in range(11)]
+        remote = [listed(i) for i in range(11)]
+        results[-1].file.size = 147_060_912
+        remote[-1].size = 242_060_912
+        with (
+            patch("bunkr.__main__.setup_logger", return_value=nullcontext(None)),
+            patch.object(BunkrAPI, "connect"),
+            patch.object(BunkrUploader, "upload", return_value=results) as send,
+            patch.object(BunkrAPI, "list_uploads", return_value=remote) as listing,
+            self.assertLogs("bunkr", "INFO") as logs,
+            self.assertRaises(SystemExit) as exit_status,
+        ):
+            await _upload(Path(), False, Config(token="test", album="example"))
+        self.assertEqual(exit_status.exception.code, 1)
+        send.assert_awaited_once()
+        sleep.assert_awaited_once_with(1)
+        self.assertEqual(listing.await_args_list, [call("42")] * 2)
+        self.assertIn("Size mismatch in album 42: photo (10).jpg", logs.output[-2])
+        self.assertIn("Local: 147060912 bytes | Remote: 242060912 bytes", logs.output[-2])
+        self.assertIn("Present: 10/11 | Missing: 0 | Size mismatch: 1", logs.output[-1])
+        self.assertNotIn("Missing from", "\n".join(logs.output))
+        self.assertEqual(missing_uploads(results, remote), [results[-1]])
+
+    @patch("bunkr.verification.asyncio.sleep")
+    async def test_recovered_id_size_mismatch_and_missing_slug_count_separately(self, _sleep):
+        recovered, absent = accepted(1), accepted(2)
+        recovered.result.files[0] = FileResponse(name="stored1.jpg", url=None, recovered_id=1)
+        row = listed(1)
+        row.slug = None
+        row.size = 50
+        other = listed(3)
+        other.original = absent.file.name
+        other.size = 50
+        api = AsyncMock(spec=BunkrAPI)
+        api.list_uploads.return_value = [row, other]
+        with self.assertLogs("bunkr.verification", "INFO") as logs:
+            self.assertFalse(await verify_uploads(api, [recovered, absent], initial_ids=set()))
+        self.assertIn("Missing from album 42: photo (2).jpg", logs.output[0])
+        self.assertIn("Size mismatch in album 42: photo (1).jpg", logs.output[1])
+        self.assertIn("Present: 0/2 | Missing: 1 | Size mismatch: 1", logs.output[-1])
+
+    @patch("bunkr.verification.asyncio.sleep")
+    async def test_transient_size_difference_clears_on_second_listing(self, sleep):
+        row = listed(1)
+        row.size = 0
+        api = AsyncMock(spec=BunkrAPI)
+        api.list_uploads.side_effect = [[row], [listed(1)]]
+        with self.assertLogs("bunkr.verification", "INFO") as logs:
+            self.assertTrue(await verify_uploads(api, [accepted(1)]))
+        sleep.assert_awaited_once_with(1)
+        self.assertEqual(len(logs.output), 1)
+        self.assertTrue(logs.output[0].endswith("Present: 1/1 | Missing: 0"))
+
+    @patch("bunkr.verification.asyncio.sleep")
+    async def test_name_fallback_cannot_hide_recovered_id_size_mismatch(self, _sleep):
+        first, recovered = accepted(1), accepted(2)
+        recovered.result.files[0] = FileResponse(name="stored2.jpg", url=None, recovered_id=2)
+        recovered.file.size = 200
+        row = listed(2)
+        row.slug = None
+        row.original = first.file.name
+        api = AsyncMock(spec=BunkrAPI)
+        api.list_uploads.return_value = [row]
+        with self.assertLogs("bunkr.verification", "INFO") as logs:
+            self.assertFalse(await verify_uploads(api, [first, recovered], initial_ids=set()))
+        self.assertIn("Missing from album 42: photo (1).jpg", logs.output[0])
+        self.assertIn("Size mismatch in album 42: photo (2).jpg", logs.output[1])
+        self.assertIn("Present: 0/2 | Missing: 1 | Size mismatch: 1", logs.output[-1])
+
     async def test_multiple_pages_with_correct_filter(self):
         results = [accepted(i) for i in range(56)]
         rows = [listed(i).model_dump() for i in range(56)]

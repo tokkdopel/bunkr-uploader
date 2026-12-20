@@ -159,34 +159,49 @@ class UploadTimeoutTests(unittest.IsolatedAsyncioTestCase):
             [FIRST / "upload", SECOND / "upload"],
         )
 
-    async def test_other_chunk_error_does_not_consume_first_timeout_retry(self):
-        success, changed, _ = await self.send(
-            b"abc", [ClientResponseError(None, (), status=503), TimeoutError(), OK, OK, OK]
-        )
-        self.assertTrue(success)
-        self.assertFalse(changed)
-        self.assertEqual(self.request.await_count, 5)
-        self.node.assert_not_awaited()
-        self.listing.assert_not_awaited()
-
-    async def test_one_timeout_retries_only_the_affected_chunk(self):
-        success, changed, _ = await self.send(b"abc", [OK, TimeoutError(), OK, OK])
+    async def test_connection_setup_failure_retries_only_the_affected_chunk(self):
+        success, changed, _ = await self.send(b"abc", [OK, ConnectionTimeoutError(), OK, OK])
         self.assertTrue(success)
         self.assertFalse(changed)
         self.assertEqual(self.request.await_count, 4)
-        self.listing.assert_not_awaited()
         self.node.assert_not_awaited()
+        self.listing.assert_not_awaited()
 
-    async def test_repeated_chunk_timeout_restarts_on_new_server(self):
-        success, changed, _ = await self.send(
-            b"abc", [OK, TimeoutError(), TimeoutError(), OK, OK, OK]
+    async def test_ambiguous_chunk_failure_obeys_file_retry_limit_without_finishing(self):
+        success, changed, _ = await self.send(b"abc", [OK, TimeoutError(), TimeoutError()])
+        self.assertFalse(success)
+        self.assertTrue(changed)
+        self.assertEqual(
+            [c.args[0] for c in self.request.await_args_list],
+            [FIRST / "upload", FIRST / "upload", SECOND / "upload"],
         )
+        self.node.assert_awaited_once()
+        self.listing.assert_not_awaited()
+
+    async def test_missing_or_invalid_chunk_ack_restarts_with_new_uuid(self):
+        for reply in (None, {}, {"success": False}, {"success": "false"}, ValueError()):
+            with self.subTest(reply=reply):
+                self.request.reset_mock()
+                success, changed, _ = await self.send(b"abc", [OK, reply, OK, OK, OK])
+                self.assertTrue(success)
+                self.assertTrue(changed)
+                self.assertEqual(self.request.await_count, 5)
+                self.node.assert_not_awaited()
+
+    async def test_numeric_ack_does_not_restart_chunks(self):
+        success, changed, _ = await self.send(b"abc", [{"success": 1}, OK, OK])
+        self.assertTrue(success)
+        self.assertFalse(changed)
+        self.assertEqual(self.request.await_count, 3)
+
+    async def test_read_timeout_on_second_chunk_restarts_on_new_server(self):
+        success, changed, _ = await self.send(b"abc", [OK, SocketTimeoutError(), OK, OK, OK])
         self.assertTrue(success)
         self.assertTrue(changed)
         self.listing.assert_not_awaited()
         self.assertEqual(
             [c.args[0] for c in self.request.await_args_list],
-            [FIRST / "upload"] * 3 + [SECOND / "upload"] * 2 + [SECOND / "upload/finishchunks"],
+            [FIRST / "upload"] * 2 + [SECOND / "upload"] * 2 + [SECOND / "upload/finishchunks"],
         )
 
     async def test_finish_connection_timeout_restarts_on_new_server(self):

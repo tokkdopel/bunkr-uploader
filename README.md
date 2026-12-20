@@ -14,17 +14,14 @@ again to send only the files missing from your destination.
 - Recheck pending files before one automatic retry on another server.
 - Retry uploads rejected with HTTP 413 using smaller chunks.
 - Check uncertain uploads against the destination and pause the queue during server lookup timeouts.
-- Track each upload with a progress bar, server address, and final file link.
+- Track the batch, active transfers and recent activity in one live terminal panel.
 - Skip files already in the destination without relying on local logs.
 - Verify new uploads against the destination and save per-file results in JSONL.
 
-<div align="center">
+![Live upload panel with two transfers and recent activity](assets/upload-panel.png)
 
-![Server addresses and progress bars for active uploads](assets/preview1.png)
-
-![Completed uploads and file links](assets/preview2.png)
-
-</div>
+The panel adapts to your terminal and shows when pending uploads will be checked.
+For batches, open the JSONL file shown at the end to find individual links.
 
 ## Installation
 
@@ -108,10 +105,10 @@ starts, the uploader can retry within the attempt limit. HTTP 502 requests
 another server and HTTP 503 retries on the current server. A connection
 timeout can also trigger an immediate server switch.
 
-A single chunk cannot finish the file. The uploader retries the first timeout
-on that chunk if the chunk attempt limit allows it. A second timeout on that
-chunk or an exhausted chunk limit ends the file attempt. Switching servers
-restarts the file from byte zero.
+If a connection fails before sending data, `--chunk-retries` limits retries
+of that chunk. If the server may have received it, the next file attempt
+starts from byte zero with a new upload ID to avoid duplicating bytes.
+Each restart counts toward `--retries`.
 
 If the server lookup times out, the queue pauses while one worker retries
 after 5, 10, 20 and 40 seconds. A longer `--delay` takes precedence. These waits
@@ -203,12 +200,11 @@ one JSONL record even if the listing has no link. The batch summary counts
 unconfirmed uploads separately from failed uploads.
 On a controlled interruption, it finishes writing queued JSONL records before exiting.
 
-A recovered file must still have the same ID and size. Other results use the
-file link identifier and size, falling back to filename and size when an
-identifier is unavailable. Each remote file counts once. If files are missing
-or the listing fails, the CLI checks again after one second. It reports missing
-files, an incomplete check or additional new IDs matching accepted names and
-sizes (possible duplicates) and exits with status 1 if a problem remains.
+Verification matches each remote file once by ID or link and size, falling
+back to filename and size when needed. Recovered files require the same ID.
+If files are missing, sizes differ or the listing fails, the CLI checks again
+after one second. It reports size mismatches separately with both byte counts.
+Unresolved issues, including possible duplicates, result in exit status 1.
 Verification never resends, deletes or moves files.
 
 The uploader writes logs and `*.results.jsonl` files to `bunkr_uploader_logs`

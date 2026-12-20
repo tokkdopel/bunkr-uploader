@@ -20,6 +20,7 @@ from bunkr.api.errors import (
     FileUploadError,
     NodeUnavailableError,
     UploadSyncError,
+    connection_setup_failed,
     is_bad_gateway,
     is_payload_too_large,
     is_timeout,
@@ -86,7 +87,13 @@ class FileUploadResult:
 def log_results(results: list[FileUploadResult]) -> None:
     for result in results:
         url = result.result.files[0].url if result.result.files else None
-        logger.info("%s: success: %s, url: %s", result.file.name, result.result.success, url)
+        logger.info(
+            "%s: success: %s, url: %s",
+            result.file.name,
+            result.result.success,
+            url,
+            extra=UPLOAD_DETAIL if len(results) > 1 and result.result.success else None,
+        )
 
 
 @dataclasses.dataclass(slots=True)
@@ -135,13 +142,13 @@ class BunkrUploader(ApiProxy):
         self._nodes_ready.set()
 
     async def _direct_upload(self, upload: FileUpload, server: URL) -> UploadResponse:
-        with progress.new_upload(upload.name, upload.size) as hook:
+        with progress.new_upload(upload.name, upload.size, server.host or "") as hook:
             return await self._api.upload(upload, server, on_progress=hook.advance)
 
     async def _chunked_upload(
         self, upload: FileUpload, server: URL, chunk_size: int
     ) -> UploadResponse:
-        with progress.new_upload(upload.name, upload.size) as hook:
+        with progress.new_upload(upload.name, upload.size, server.host or "") as hook:
             chunk_gen = _iter_chunked(upload, chunk_size)
             try:
                 async for chunk in chunk_gen:
@@ -153,7 +160,7 @@ class BunkrUploader(ApiProxy):
             return await self._api.finish_chunks(upload, server)
 
     async def __upload_chunk(self, upload: FileUpload, server: URL, chunk: Chunk) -> None:
-        """Upload a single chunk with retry mechanism."""
+        """Only reuse an index if the previous request could not have sent bytes."""
         timeouts = 0
         for attempt in range(self.config.chunk_retries):
             msg = (
@@ -171,11 +178,10 @@ class BunkrUploader(ApiProxy):
                     timeouts += 1
                 if (
                     attempt == self.config.chunk_retries - 1
-                    or is_bad_gateway(cause)
-                    or is_payload_too_large(cause)
+                    or not connection_setup_failed(cause)
                     or timeouts >= 2
                 ):
-                    raise FileUploadError(upload, payload_size=len(chunk.data)) from cause
+                    raise FileUploadError(upload, payload_size=len(chunk.data)) from (cause or e)
                 logger.error(str(e), extra=UPLOAD_DETAIL)
                 await asyncio.sleep(self.config.delay)
 
@@ -191,6 +197,7 @@ class BunkrUploader(ApiProxy):
             return
         self._failures.pop(server, None)
         self._cooldowns[server] = now + cooldown.COOLDOWN_SECONDS
+        progress.note("Cooldown", f"{server.host}  /  {reason}  /  {cooldown.COOLDOWN_SECONDS}s")
         if self.cooldown_dir is not None:
             cooldown.start(self.cooldown_dir, server)
         logger.debug(
@@ -247,6 +254,7 @@ class BunkrUploader(ApiProxy):
                     continue
                 result = FileUploadResult(item.file, response)
                 self.upload_callback(result)
+                progress.resolved(item.file, response.success)
                 outcomes[index] = result
             del pending[index]
 
@@ -254,10 +262,13 @@ class BunkrUploader(ApiProxy):
         self, outcomes: list[_Outcome], pending: dict[int, _PendingUpload], album_id: str | None
     ) -> None:
         """Share one paginated listing per check across all uncertain writes."""
-        logger.info("Checking destination for %d pending upload(s).", len(pending))
+        logger.info(
+            "Checking destination for %d pending upload(s).", len(pending), extra=UPLOAD_DETAIL
+        )
         failures = iter(API_BACKOFF)
         round_number = 0
         while pending:
+            progress.phase("Checking", "Checking destination for pending uploads")
             try:
                 remote = await self._api.list_uploads(album_id)
             except (ClientError, TimeoutError, ValueError) as exc:
@@ -274,7 +285,9 @@ class BunkrUploader(ApiProxy):
                     type(exc).__name__,
                     max(delay, self.config.delay),
                 )
-                await asyncio.sleep(max(delay, self.config.delay))
+                wait = max(delay, self.config.delay)
+                progress.phase("Checking", "Retry destination check", delay=wait)
+                await asyncio.sleep(wait)
                 continue
 
             self._apply_listing(outcomes, pending, remote)
@@ -285,7 +298,9 @@ class BunkrUploader(ApiProxy):
             )
             if not pending or round_number >= len(delays):
                 return
-            await asyncio.sleep(max(delays[round_number], self.config.delay))
+            wait = max(delays[round_number], self.config.delay)
+            progress.phase("Checking", "Next destination check", delay=wait)
+            await asyncio.sleep(wait)
             round_number += 1
 
     async def _second_round(
@@ -316,6 +331,7 @@ class BunkrUploader(ApiProxy):
         uncertain = {}
         waited = all(item.deferred for item in pending.values())
         for start in range(0, len(eligible), width):
+            progress.phase("Round 2", "Selecting upload servers")
             servers = {}
             for index in eligible[start : start + width]:
                 if index not in pending or pending[index].unsafe:
@@ -338,8 +354,11 @@ class BunkrUploader(ApiProxy):
             # Recheck immediately before each group of parallel writes. A late
             # commit can become visible while another file is being retried.
             if not waited:
-                await asyncio.sleep(max(_RECHECK_DELAY, self.config.delay))
+                wait = max(_RECHECK_DELAY, self.config.delay)
+                progress.phase("Round 2", "Pre-upload check", delay=wait)
+                await asyncio.sleep(wait)
                 waited = True
+            progress.phase("Round 2", "Checking destination before upload")
             try:
                 remote = await self._api.list_uploads(album_id)
             except (ClientError, TimeoutError, ValueError):
@@ -356,17 +375,22 @@ class BunkrUploader(ApiProxy):
             ready = {i: pending[i] for i in servers if i in pending and not pending[i].unsafe}
             if not ready:
                 continue
-            logger.info("Retrying %d pending upload(s).", len(ready))
-            with progress.new_progress():
-                async with asyncio.TaskGroup() as tg:
-                    tasks = {}
-                    for index, item in ready.items():
-                        await self._sem.acquire()
-                        tasks[index] = tg.create_task(
-                            self._try_upload(
-                                item.file, album_id, previous=item, server=servers[index]
-                            )
-                        )
+            deferred = sum(item.deferred for item in ready.values())
+            if 0 < deferred < len(ready):
+                detail = f"Retrying {len(ready) - deferred}  /  Starting {deferred} deferred"
+            else:
+                action = "Uploading" if deferred else "Retrying"
+                noun = "file" if len(ready) == 1 else "files"
+                detail = f"{action} {len(ready)} pending {noun}"
+            progress.phase("Round 2", detail)
+            logger.info("Retrying %d pending upload(s).", len(ready), extra=UPLOAD_DETAIL)
+            async with asyncio.TaskGroup() as tg:
+                tasks = {}
+                for index, item in ready.items():
+                    await self._sem.acquire()
+                    tasks[index] = tg.create_task(
+                        self._try_upload(item.file, album_id, previous=item, server=servers[index])
+                    )
             for index, task in tasks.items():
                 del pending[index]
                 result = task.result()
@@ -458,13 +482,19 @@ class BunkrUploader(ApiProxy):
                 can_commit = chunk_size is None or e.payload_size is None
                 early_rejection = e.incomplete_body and status in (502, 503)
                 if can_commit and may_have_committed(cause) and not early_rejection:
+                    progress.note("Pending", f"{upload.name}  /  {detail} on {server.host}")
                     logger.warning(
-                        "Pending confirmation: %s (%s, %s).", upload.name, detail, server.host
+                        "Pending confirmation: %s (%s, %s).",
+                        upload.name,
+                        detail,
+                        server.host,
+                        extra=UPLOAD_DETAIL,
                     )
                     return _PendingUpload(
                         upload, server, attempt + 1, chunk_size, gateway=status in (502, 503)
                     )
                 if attempt < stop - 1:
+                    progress.note("Retry", f"{upload.name}  /  {detail} on {server.host}")
                     logger.error(
                         "%s (%s, %s, attempt %d/%d)",
                         upload.name,
@@ -477,8 +507,6 @@ class BunkrUploader(ApiProxy):
                     await asyncio.sleep(self.config.delay)
                     if reason:
                         server = await self._request_upload_server(previous=server, reason=reason)
-                        if chunk_size is not None:
-                            upload.uuid = str(uuid4())
                     elif is_payload_too_large(cause):
                         smaller = _smaller_chunk_size(e.payload_size, chunk_size, limit)
                         if smaller is None or reduced_on == server:
@@ -488,13 +516,15 @@ class BunkrUploader(ApiProxy):
                         if smaller is not None:
                             chunk_size = smaller
                             reduced_on = server
-                        # Never combine chunks from different attempts or sizes.
-                        upload.uuid = str(uuid4())
                         logger.debug(
                             "HTTP 413: restarting %s from byte zero (%s)",
                             upload.name,
                             f"{chunk_size} bytes per chunk" if chunk_size else "direct upload",
                         )
+                    # A node may append data even if its reply never reaches us.
+                    # Never restart at byte zero in a partially written session.
+                    if chunk_size is not None or is_payload_too_large(cause):
+                        upload.uuid = str(uuid4())
                     continue
 
                 logger.error(
@@ -626,7 +656,8 @@ class BunkrUploader(ApiProxy):
             logger.info(
                 "%s: switching from %s to %s", reason, previous, server, extra=UPLOAD_DETAIL
             )
-            logger.info("server = %r", server)
+            progress.note("Switch", f"{previous.host} -> {server.host}  /  {reason}")
+            logger.info("server = %r", server, extra=UPLOAD_DETAIL)
         return server
 
     async def _get_album_id(self, album_name: str) -> int:
@@ -739,7 +770,9 @@ class BunkrUploader(ApiProxy):
         self._nodes_offline = False
         self._sync_error = None
         tasks: list[asyncio.Task[_Outcome]] = []
-        with progress.new_progress():
+        with progress.new_progress(
+            len(files_to_upload), album or "Unassigned uploads", len(files) - len(files_to_upload)
+        ):
             async with asyncio.TaskGroup() as tg:
                 for file in files_to_upload:
                     _ = await self._sem.acquire()
@@ -749,16 +782,16 @@ class BunkrUploader(ApiProxy):
                     task = tg.create_task(self._try_upload(file, album_id))
                     tasks.append(task)
 
-        outcomes = [task.result() for task in tasks]
-        interrupted = len(tasks) < len(files_to_upload) or any(r is None for r in outcomes)
-        try:
-            await self._recover_pending(outcomes, album_id)
-        except TimeoutError:
-            self._sync_error = UploadSyncError(
-                "Verification timed out. Check the destination before resuming."
-            )
-        except UploadSyncError as exc:
-            self._sync_error = exc
+            outcomes = [task.result() for task in tasks]
+            interrupted = len(tasks) < len(files_to_upload) or any(r is None for r in outcomes)
+            try:
+                await self._recover_pending(outcomes, album_id)
+            except TimeoutError:
+                self._sync_error = UploadSyncError(
+                    "Verification timed out. Check the destination before resuming."
+                )
+            except UploadSyncError as exc:
+                self._sync_error = exc
 
         results = [r for r in outcomes if isinstance(r, FileUploadResult)]
         if self._sync_error or self._nodes_offline:
@@ -781,7 +814,8 @@ class BunkrUploader(ApiProxy):
         return results
 
     async def verify(self, results: list[FileUploadResult]) -> bool:
-        return await verify_uploads(self._api, results, initial_ids=self._initial_ids)
+        with progress.verifying(any(result.result.success for result in results)):
+            return await verify_uploads(self._api, results, initial_ids=self._initial_ids)
 
     async def _try_upload(
         self,
@@ -796,11 +830,14 @@ class BunkrUploader(ApiProxy):
             if server is None:
                 server = await self._request_upload_server()
                 if server is None:
+                    progress.pending(upload, deferred=True)
                     logger.warning(
-                        "Deferring %s: all offered servers are on cooldown.", upload.name
+                        "Deferring %s: all offered servers are on cooldown.",
+                        upload.name,
+                        extra=UPLOAD_DETAIL,
                     )
                     return _PendingUpload(upload)
-            logger.info("server = %r", server)
+            logger.info("server = %r", server, extra=UPLOAD_DETAIL)
             if previous is None:
                 response = await self._upload(upload, server)
             else:
@@ -817,14 +854,20 @@ class BunkrUploader(ApiProxy):
             self._sem.release()
 
         if isinstance(response, _PendingUpload):
+            progress.pending(upload, deferred=response.deferred)
             if response.deferred:
-                logger.warning("Deferring %s: all offered servers are on cooldown.", upload.name)
+                logger.warning(
+                    "Deferring %s: all offered servers are on cooldown.",
+                    upload.name,
+                    extra=UPLOAD_DETAIL,
+                )
             return response
         if previous is not None and not previous.deferred and not response.success:
             # A rejected retry says nothing about the original uncertain write.
             return previous
         result = FileUploadResult(upload, response)
         self.upload_callback(result)
+        progress.resolved(upload, response.success)
         return result
 
 

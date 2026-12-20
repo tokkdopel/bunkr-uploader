@@ -111,14 +111,14 @@ def deduplicate_uploads(
 def missing_uploads(
     results: list[FileUploadResult], remote: list[ListedUpload]
 ) -> list[FileUploadResult]:
-    """Match each remote file at most once, preferring the returned /f/ identifier."""
-    missing, _ = _match_uploads(results, remote)
-    return missing
+    """Block automatic retries if any accepted file lacks an exact match."""
+    missing, mismatches, _ = _match_uploads(results, remote)
+    return missing + [result for result, _ in mismatches]
 
 
 def _match_uploads(
     results: list[FileUploadResult], remote: list[ListedUpload]
-) -> tuple[list[FileUploadResult], set[int]]:
+) -> tuple[list[FileUploadResult], list[tuple[FileUploadResult, int]], set[int]]:
     local_names = {
         (name, r.file.size) for r in results for name in {r.file.name, r.file.upload_name}
     }
@@ -133,8 +133,9 @@ def _match_uploads(
 
     used = set()
     missing = []
+    mismatches = []
+    fallback = []
     for result in results:
-        upload = result.file
         if not result.result.files:
             missing.append(result)
             continue
@@ -147,21 +148,33 @@ def _match_uploads(
             else by_slug.get(slug)
         )
         if not match and response.recovered_id is None:
-            # Some listings omit the slug. A name match must never override a different slug.
-            match = next(
-                (
-                    file
-                    for name in (response.name, upload.name, upload.upload_name)
-                    for file in by_name.get((name, upload.size), ())
-                    if file.id not in used and not (slug and file.slug)
-                ),
-                None,
-            )
-        if match and match.id not in used and match.size == upload.size:
+            fallback.append((result, slug))
+            continue
+        if not match or match.id in used:
+            missing.append(result)
+            continue
+        used.add(match.id)
+        # Only an ID or slug can identify an upload independently of its size.
+        if match.size != result.file.size:
+            mismatches.append((result, match.size))
+
+    # Reserve all identified rows before matching names, even if their sizes differ.
+    for result, slug in fallback:
+        upload = result.file
+        match = next(
+            (
+                file
+                for name in (result.result.files[0].name, upload.name, upload.upload_name)
+                for file in by_name.get((name, upload.size), ())
+                if file.id not in used and not (slug and file.slug)
+            ),
+            None,
+        )
+        if match:
             used.add(match.id)
         else:
             missing.append(result)
-    return missing, used
+    return missing, mismatches, used
 
 
 async def verify_uploads(
@@ -176,6 +189,7 @@ async def verify_uploads(
     destination = f"album {album_id}" if album_id else "unassigned uploads"
     names = {(name, r.file.size) for r in accepted for name in {r.file.name, r.file.upload_name}}
     missing = accepted
+    mismatches = []
     extra = set()
     for attempt in range(2):
         if attempt:
@@ -190,7 +204,7 @@ async def verify_uploads(
         else:
             if initial_ids is not None:
                 remote = [row for row in remote if row.id not in initial_ids]
-            missing, used = _match_uploads(accepted, remote)
+            missing, mismatches, used = _match_uploads(accepted, remote)
             if initial_ids is not None:
                 extra = {
                     row.id
@@ -199,18 +213,27 @@ async def verify_uploads(
                     and (name := row.original or row.name)
                     and ((name, row.size) in names or (unquote(name), row.size) in names)
                 }
-            if not missing:
+            if not missing and not mismatches:
                 break
 
     for result in missing:
         logger.warning("Missing from %s: %s", destination, result.file.name)
+    for result, size in mismatches:
+        logger.warning(
+            "Size mismatch in %s: %s | Local: %d bytes | Remote: %d bytes",
+            destination,
+            result.file.name,
+            result.file.size,
+            size,
+        )
     logger.info(
-        "Verified %s | Present: %d/%d | Missing: %d",
+        "Verified %s | Present: %d/%d | Missing: %d%s",
         destination,
-        len(accepted) - len(missing),
+        len(accepted) - len(missing) - len(mismatches),
         len(accepted),
         len(missing),
+        f" | Size mismatch: {len(mismatches)}" if mismatches else "",
     )
     if extra:
         logger.warning("Possible duplicates: %d additional matching destination IDs.", len(extra))
-    return not missing and not extra
+    return not missing and not mismatches and not extra

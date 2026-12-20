@@ -44,6 +44,7 @@ _LIST_TIMEOUT = 120
 _SEMAPHORE = asyncio.Semaphore(50)
 _parse_albums = TypeAdapter(list[Album]).validate_python
 _parse_uploads = TypeAdapter(list[ListedUpload]).validate_python
+_parse_chunk_success = TypeAdapter(bool).validate_python
 
 logger = logging.getLogger(__name__)
 
@@ -368,10 +369,11 @@ class BunkrAPI:
         try:
             form = _create_chunk_form(file, chunk, chunk.chunk_size or self.chunk_size)
             result = await self._request_json(server / "upload", form=form)
+            acknowledged = isinstance(result, dict) and _parse_chunk_success(result.get("success"))
         except Exception as e:
             raise ChunkUploadError(file, chunk) from e
 
-        if not isinstance(result, dict) or not result.get("success"):
+        if not acknowledged:
             raise ChunkUploadError(file, chunk)
 
     async def finish_chunks(
