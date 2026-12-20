@@ -641,7 +641,13 @@ class BunkrUploader(ApiProxy):
             await iter_albums.aclose()
 
         logger.info(f"Album '{album_name}' does not exist, creating")
-        album = await self._api.create_album(album_name, description=album_name)
+        # The dashboard uses "download" for public listing and "public" for the album link.
+        album = await self._api.create_album(
+            album_name,
+            description=album_name,
+            public=self.config.public,
+            download=self.config.public,
+        )
         return album.id
 
     async def _prepare_uploads(self, path: Path, *, recurse: bool) -> tuple[FileUpload, ...]:

@@ -18,7 +18,7 @@ class Config(BaseModel, defer_build=True):
     "Size of chunks to use for uploads. 0 or `None` will use the server's maximum chunk size"
 
     public: bool = True
-    "Make all uploaded files public"
+    "Enable the public link and public listing for new albums"
 
     retries: Annotated[int, Parameter(alias="-R")] = Field(default=3, gt=0)
     "Maximum upload attempts per file, including the first"

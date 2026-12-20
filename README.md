@@ -224,6 +224,7 @@ in the current working directory. Folder uploads skip these files and
 | --- | --- | --- |
 | `-t`, `--token` | Bunkr API token | `BUNKR_TOKEN` environment variable |
 | `-n`, `--album` | Album name | No album |
+| `--public`, `--no-public` | Enable or disable the public link and public listing for new albums. | Enabled |
 | `--recurse` | Include files in subfolders | Off |
 | `-c`, `--concurrent-uploads` | Number of parallel uploads (1–50) | 2 |
 | `--chunk-size` | Size of each chunk for large files | Server maximum |
@@ -231,9 +232,10 @@ in the current working directory. Folder uploads skip these files and
 | `--chunk-retries` | Maximum attempts per chunk, including the first | 2 |
 | `--delay` | Seconds to wait before retrying | 1 |
 
-The CLI accepts `--public` and `--no-public`, but currently
-creates public albums regardless of that setting. Check the album's visibility
-in your Bunkr dashboard before uploading.
+Use `--no-public` with a new album name to request that Bunkr disable both the
+album's public link and its listing on bunkr-albums.io. Existing albums keep
+their settings. Check both options in the dashboard before uploading sensitive
+content. These settings do not guarantee that individual file links are private.
 
 ## TODO
 
