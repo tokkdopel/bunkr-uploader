@@ -126,7 +126,7 @@ the same command again to sync and resume.
 
 Pending HTTP 502 and 503 responses get an extra destination check after 8
 seconds. If files still appear to be missing, the uploader looks for a
-different server outside cooldown. It waits at least 8 more seconds before
+different eligible server. It waits at least 8 more seconds before
 the second round and refreshes the destination before each group of parallel
 uploads. Files that have appeared in the meantime are confirmed without
 another upload.
@@ -144,30 +144,38 @@ the destination to settle before running the same command again.
 
 ### Server cooldowns
 
-Three consecutive HTTP 502 failures or three consecutive timeouts on one
-server start a five-minute cooldown. The CLI remembers the remaining time
-across runs, even from a different working directory. Uploads already in
-progress can finish without ending the cooldown early.
+Three consecutive HTTP 502 responses or three consecutive timeouts on one
+server trigger a five-minute cooldown. Another full streak within five minutes
+of expiry doubles the next cooldown to 10 minutes, then 20 minutes at most.
+A successful new upload or five minutes without another full streak after
+expiry resets the next cooldown to five minutes.
 
-If all three server lookups return servers on cooldown, the uploader defers
-that file and continues with the queue. Lookups do not count as upload
+The first five minutes always block new uploads to that server. During the
+extra time, one file can try it early if three lookups find no eligible
+alternative. Success ends the cooldown. Failure leaves the original deadline
+in place. An upload already in progress when the cooldown began cannot end
+it early.
+
+If three lookups find no eligible server, the uploader defers the file
+and continues with the queue. Lookups do not count as upload
 attempts. During the second round, the uploader requests a server again
 and rechecks the destination before sending. A file that has never been
 sent still gets its first attempt even with `--retries 1`.
 
-If the second round offers only servers on cooldown or the server that lost
-the reply, the uploader finishes the other groups and waits `--delay` once.
+The second round excludes the server that lost the reply. If no eligible
+server is available, the uploader finishes the other groups and waits `--delay` once.
 It then makes up to three final server lookups per affected file and checks
 the destination again before sending. This does not increase `--retries` or
 allow a second resend. If no eligible server is available, the file stays
 pending and the command exits with status 1. Run the same command again
 later to sync and resume.
 
-On Windows the CLI stores empty marker files in
+The CLI remembers cooldowns across runs. On Windows it stores markers in
 `%LOCALAPPDATA%\bunkr\cooldowns`. Other systems use
-`$XDG_CACHE_HOME/bunkr/cooldowns` or `~/.cache/bunkr/cooldowns`. Each marker
-uses a hash of the server origin and its modification time. If the cache
-is unavailable, cooldowns still work in memory for the current run.
+`$XDG_CACHE_HOME/bunkr/cooldowns` or `~/.cache/bunkr/cooldowns`. Markers use
+a hash of the server origin and record the start time, duration and whether
+the early attempt was used. If the cache is unavailable, cooldowns still
+work in memory for the current run.
 
 ## One-way sync
 

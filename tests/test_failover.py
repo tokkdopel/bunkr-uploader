@@ -242,10 +242,10 @@ class CooldownTests(unittest.IsolatedAsyncioTestCase):
         result = await self.client._upload(self.sample(), server)
         self.assertTrue(result.success)
 
-    async def select(self, *nodes, previous=None):
+    async def select(self, *nodes, previous=None, recovery=False):
         self.request.side_effect = nodes
         before = self.request.await_count
-        selected = await self.client._request_upload_server(previous=previous)
+        selected = await self.client._request_upload_server(previous=previous, recovery=recovery)
         self.assertEqual(self.request.await_count - before, len(nodes))
         return selected
 
@@ -261,6 +261,83 @@ class CooldownTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.select(SAME_NODE), FIRST)
         await self.fail(FIRST)
         self.assertEqual(await self.select(SAME_NODE), FIRST)
+
+    async def test_progressive_cooldown_doubles_only_after_another_streak_and_caps(self):
+        with patch("bunkr.uploader.progress.note") as note:
+            for seconds in (300, 600, 1200, 1200):
+                for _ in range(2):
+                    await self.fail(FIRST)
+                self.assertEqual(await self.select(SAME_NODE), FIRST)
+                await self.fail(FIRST)
+                note.assert_called_with("Cooldown", f"{FIRST.host}  /  HTTP 502  /  {seconds}s")
+                self.clock.return_value += seconds - 1
+                self.assertEqual(await self.select(SAME_NODE, NEW_NODE), SECOND)
+                self.client._record_failure(FIRST, "HTTP 502")
+                self.clock.return_value += 1
+                self.assertEqual(await self.select(SAME_NODE), FIRST)
+
+    async def test_progressive_cooldown_resets_after_success_or_quiet_period(self):
+        for reset in ("success", "quiet"):
+            with self.subTest(reset=reset):
+                for _ in range(3):
+                    await self.fail(FIRST)
+                self.clock.return_value += 300
+                if reset == "success":
+                    await self.succeed(FIRST)
+                else:
+                    self.clock.return_value += 300
+                for _ in range(3):
+                    await self.fail(FIRST)
+                self.clock.return_value += 300
+                self.assertEqual(await self.select(SAME_NODE), FIRST)
+                await self.succeed(FIRST)
+
+    async def test_progressive_cooldown_does_not_mix_failure_streaks_or_servers(self):
+        for _ in range(3):
+            self.client._record_failure(FIRST, "Timeout")
+        self.clock.return_value += 310
+        for reason in ("HTTP 502", "Timeout", "Timeout"):
+            self.client._record_failure(FIRST, reason)
+        self.assertEqual(await self.select(SAME_NODE), FIRST)
+        self.client._record_failure(FIRST, "Timeout")
+        for _ in range(3):
+            self.client._record_failure(SECOND, "Timeout")
+        self.clock.return_value += 300
+        self.assertEqual(await self.select(SAME_NODE, NEW_NODE), SECOND)
+        self.clock.return_value += 300
+        self.assertEqual(await self.select(SAME_NODE), FIRST)
+
+    async def test_only_server_can_recover_during_extended_cooldown(self):
+        for _ in range(3):
+            await self.fail(FIRST)
+        self.clock.return_value += 310
+        for _ in range(3):
+            await self.fail(FIRST)
+        self.clock.return_value += 299
+        self.assertIsNone(await self.select(SAME_NODE, SAME_NODE, SAME_NODE))
+        self.clock.return_value += 1
+        self.assertEqual(await self.select(SAME_NODE, NEW_NODE), SECOND)
+        self.assertIsNone(await self.select(SAME_NODE, SAME_NODE, SAME_NODE, previous=FIRST))
+        self.assertEqual(await self.select(SAME_NODE, SAME_NODE, SAME_NODE), FIRST)
+        await self.succeed(FIRST)
+        self.assertEqual(await self.select(SAME_NODE), FIRST)
+        for _ in range(3):
+            await self.fail(FIRST)
+        self.clock.return_value += 300
+        self.assertEqual(await self.select(SAME_NODE), FIRST)
+
+    async def test_recovery_excludes_the_original_node_even_when_only_a_probe_remains(self):
+        for _ in range(2):
+            for _ in range(3):
+                self.client._record_failure(FIRST, "HTTP 502")
+            self.clock.return_value += 300
+        offers = SAME_NODE, NEW_NODE, SAME_NODE
+        # A safe retry can use SECOND. An uncertain write to SECOND cannot.
+        self.assertEqual(await self.select(*offers, previous=SECOND), SECOND)
+        self.assertEqual(await self.select(*offers, previous=SECOND, recovery=True), FIRST)
+        self.assertIsNone(
+            await self.select(SAME_NODE, SAME_NODE, SAME_NODE, previous=FIRST, recovery=True)
+        )
 
     async def test_success_and_unrelated_errors_break_the_streak(self):
         for status in (200, 400, 503):

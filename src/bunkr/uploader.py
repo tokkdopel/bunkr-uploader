@@ -127,7 +127,7 @@ class BunkrUploader(ApiProxy):
     _api: BunkrAPI = dataclasses.field(init=False)
     _sem: asyncio.BoundedSemaphore = dataclasses.field(init=False)
     _failures: dict[URL, tuple[str, int]] = dataclasses.field(init=False, default_factory=dict)
-    _cooldowns: dict[URL, float] = dataclasses.field(init=False, default_factory=dict)
+    _cooldowns: dict[URL, cooldown.Cooldown] = dataclasses.field(init=False, default_factory=dict)
     _nodes_ready: asyncio.Event = dataclasses.field(init=False, default_factory=asyncio.Event)
     _nodes_offline: bool = dataclasses.field(init=False, default=False)
     _initial_ids: set[int] = dataclasses.field(init=False, default_factory=set)
@@ -190,10 +190,23 @@ class BunkrUploader(ApiProxy):
                 logger.error(str(e), extra=UPLOAD_DETAIL)
                 await asyncio.sleep(self.config.delay)
 
+    def _cooldown(self, server: URL, now: float) -> cooldown.Cooldown | None:
+        state = self._cooldowns.get(server)
+        if state is None and self.cooldown_dir is not None:
+            state = cooldown.restore(self.cooldown_dir, server, now)
+            if state is not None:
+                self._cooldowns[server] = state
+                if state.until > now:
+                    logger.debug(
+                        "Restored cooldown for %s (%d seconds left)", server.host, state.until - now
+                    )
+        return state
+
     def _record_failure(self, server: URL, reason: str) -> None:
         # Parallel uploads can finish after the cooldown starts. Don't extend it.
         now = monotonic()
-        if self._cooldowns.get(server, 0) > now:
+        state = self._cooldown(server, now)
+        if state and state.until > now:
             return
         last_reason, count = self._failures.get(server, (reason, 0))
         count = count + 1 if last_reason == reason else 1
@@ -201,13 +214,12 @@ class BunkrUploader(ApiProxy):
             self._failures[server] = reason, count
             return
         self._failures.pop(server, None)
-        self._cooldowns[server] = now + cooldown.COOLDOWN_SECONDS
-        progress.note("Cooldown", f"{server.host}  /  {reason}  /  {cooldown.COOLDOWN_SECONDS}s")
+        seconds = state.next_duration(now) if state else cooldown.COOLDOWN_SECONDS
+        state = self._cooldowns[server] = cooldown.Cooldown(now + seconds, seconds)
+        progress.note("Cooldown", f"{server.host}  /  {reason}  /  {seconds}s")
         if self.cooldown_dir is not None:
-            cooldown.start(self.cooldown_dir, server)
-        logger.debug(
-            "%s: cooling down %s for %d seconds", reason, server, cooldown.COOLDOWN_SECONDS
-        )
+            cooldown.save(self.cooldown_dir, server, state)
+        logger.debug("%s: cooling down %s for %d seconds", reason, server, seconds)
 
     def _match_write(self, upload: FileUpload, remote: list[ListedUpload]) -> UploadResponse | None:
         candidates = []
@@ -325,7 +337,9 @@ class BunkrUploader(ApiProxy):
                     if item is None or item.unsafe:
                         continue
                     try:
-                        server = await self._request_upload_server(previous=item.server, quiet=True)
+                        server = await self._request_upload_server(
+                            previous=item.server, recovery=True
+                        )
                     except NodeUnavailableError:
                         return
                     except (ClientError, TimeoutError, RuntimeError, ValueError):
@@ -479,10 +493,18 @@ class BunkrUploader(ApiProxy):
                 chunk_size = min(previous.chunk_size, limit)
         for attempt in range(start, stop):
             # Another worker can start a cooldown while this file is waiting.
-            if server is None or self._is_cooling(server):
+            now = monotonic()
+            state = self._cooldown(server, now) if server is not None else None
+            if server is None or (state and state.until > now and not state.can_probe(now)):
                 if previous is not None and not previous.deferred:
                     return previous
                 return _PendingUpload(upload, attempts=attempt, chunk_size=chunk_size)
+            if state and state.can_probe(now):
+                # Claim the only probe before yielding to another upload worker.
+                state.probe_used = True
+                if self.cooldown_dir is not None:
+                    cooldown.save(self.cooldown_dir, server, state)
+                logger.debug("Trying %s during extended cooldown: no alternative", server.host)
             try:
                 if chunk_size is None:
                     result = await self._direct_upload(upload, server)
@@ -562,6 +584,10 @@ class BunkrUploader(ApiProxy):
             else:
                 # A late success must not cancel a cooldown started in parallel.
                 self._failures.pop(server, None)
+                if state and self._cooldowns.get(server) is state and result.success:
+                    del self._cooldowns[server]
+                    if self.cooldown_dir is not None:
+                        cooldown.clear(self.cooldown_dir, server, state)
                 return result
 
         return _failed_upload(upload)
@@ -615,22 +641,11 @@ class BunkrUploader(ApiProxy):
         finally:
             self._nodes_ready.set()
 
-    def _is_cooling(self, server: URL) -> bool:
-        now = monotonic()
-        if server not in self._cooldowns and self.cooldown_dir is not None:
-            remaining = cooldown.remaining(self.cooldown_dir, server)
-            if remaining:
-                self._cooldowns[server] = now + remaining
-                logger.debug("Restored cooldown for %s (%d seconds left)", server.host, remaining)
-        if self._cooldowns.get(server, 0) > now:
-            return True
-        self._cooldowns.pop(server, None)
-        return False
-
     async def _request_upload_server(
-        self, *, previous: URL | None = None, reason: str = "HTTP 502", quiet: bool = False
+        self, *, previous: URL | None = None, reason: str = "HTTP 502", recovery: bool = False
     ) -> URL | None:
         previous_available = False
+        fallback = None
         for attempt in range(1, _NODE_ATTEMPTS + 1):
             try:
                 node_response = await self._lookup_node()
@@ -658,17 +673,29 @@ class BunkrUploader(ApiProxy):
                 raise RuntimeError("Unable to get server to upload")
 
             server = node_response.url.with_path("/api/")
-            if self._is_cooling(server):
+            same_origin = previous is not None and server.origin() == previous.origin()
+            now = monotonic()
+            state = self._cooldown(server, now)
+            if state and state.until > now:
+                if not same_origin and state.can_probe(now):
+                    fallback = server
                 continue
-            if server != previous:
+            if not same_origin:
                 break
-            previous_available = True
+            # Recovery must never resend an uncertain write to its original node.
+            previous_available = not recovery
         else:
-            if not previous_available or previous is None or self._is_cooling(previous):
+            # Prefer any eligible node outside cooldown, even on the last lookup.
+            if previous_available and previous is not None:
+                now = monotonic()
+                state = self._cooldown(previous, now)
+                if state is None or state.until <= now:
+                    fallback = previous
+            if fallback is None:
                 return None
-            server = previous
+            server = fallback
 
-        if quiet:
+        if recovery:
             return server
         if server == previous:
             logger.warning(

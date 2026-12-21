@@ -1,3 +1,4 @@
+import asyncio
 import os
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from yarl import URL
 
 from bunkr import cooldown
 from bunkr.api import BunkrAPI
+from bunkr.api.errors import FileUploadError
 from bunkr.api.responses import NodeResponse, UploadResponse
 from bunkr.api.upload import FileUpload
 from bunkr.config import Config
@@ -35,6 +37,78 @@ class PersistentCooldownTests(unittest.IsolatedAsyncioTestCase):
             result = await client._request_upload_server()
         self.assertEqual(node.await_count, len(servers))
         return result
+
+    def start_extended_cooldown(self):
+        for _ in range(3):
+            self.failing._record_failure(FIRST, "HTTP 502")
+        (marker,) = self.directory.iterdir()
+        # A fresh CLI sees the first cooldown expire and the server fail again.
+        with patch("bunkr.cooldown.time", return_value=marker.stat().st_mtime + 311):
+            restarted = self.client()
+            for _ in range(3):
+                restarted._record_failure(FIRST, "HTTP 502")
+        return marker
+
+    async def test_extended_cooldown_survives_restart_and_resets_on_recovery(self):
+        marker = self.start_extended_cooldown()
+        start = marker.stat().st_mtime
+        with patch("bunkr.cooldown.time", return_value=start + 299):
+            self.assertIsNone(await self.select(self.client(), FIRST, FIRST, FIRST))
+        with patch("bunkr.cooldown.time", return_value=start + 301):
+            client = self.client()
+            self.assertEqual(await self.select(client, FIRST, SECOND), SECOND)
+            self.assertEqual(await self.select(client, FIRST, FIRST, FIRST), FIRST)
+            info = SimpleNamespace(chunkSize=SimpleNamespace(max=32))
+            with (
+                patch.object(BunkrAPI, "check", return_value=info),
+                patch.object(
+                    BunkrUploader, "_direct_upload", return_value=UploadResponse(files=[])
+                ),
+            ):
+                result = await client._upload(FileUpload.create(self.root / "photo.jpg", 3), FIRST)
+            self.assertTrue(result.success)
+            self.assertFalse(marker.exists())
+            self.assertEqual(await self.select(self.client(), FIRST), FIRST)
+
+    async def test_failed_probe_is_shared_by_workers_and_does_not_restart_the_clock(self):
+        marker = self.start_extended_cooldown()
+        start = marker.stat().st_mtime
+        client = self.client()
+
+        async def timeout(upload, server):
+            await asyncio.sleep(0)
+            raise FileUploadError(upload) from TimeoutError()
+
+        info = SimpleNamespace(chunkSize=SimpleNamespace(max=32))
+        with (
+            patch("bunkr.cooldown.time", return_value=start + 350),
+            patch.object(BunkrAPI, "check", return_value=info),
+            patch.object(BunkrUploader, "_direct_upload", side_effect=timeout) as send,
+        ):
+            # Both workers select a server before either starts its request.
+            servers = [await self.select(client, FIRST, FIRST, FIRST) for _ in range(2)]
+            self.assertEqual(servers, [FIRST, FIRST])
+            results = await asyncio.gather(
+                *(
+                    client._upload(FileUpload.create(self.root / f"{i}.jpg", 3), server)
+                    for i, server in enumerate(servers)
+                )
+            )
+            send.assert_awaited_once()
+            self.assertCountEqual([result.attempts for result in results], [0, 1])
+            self.assertIsNone(await self.select(client, FIRST, FIRST, FIRST))
+        self.assertEqual(marker.stat().st_mtime, start)
+        with patch("bunkr.cooldown.time", return_value=start + 599):
+            self.assertIsNone(await self.select(self.client(), FIRST, FIRST, FIRST))
+        with patch("bunkr.cooldown.time", return_value=start + 600):
+            self.assertEqual(await self.select(self.client(), FIRST), FIRST)
+
+    async def test_invalid_cooldown_marker_is_ignored(self):
+        marker = self.start_extended_cooldown()
+        for data in (b":used", b"unreadable", b"-600", b"999999999999999999"):
+            with self.subTest(data=data):
+                marker.write_bytes(data)
+                self.assertEqual(await self.select(self.client(), FIRST), FIRST)
 
     async def test_restart_keeps_only_the_remaining_time(self):
         for _ in range(2):
