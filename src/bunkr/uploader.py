@@ -30,12 +30,13 @@ from bunkr.api.errors import (
 from bunkr.api.responses import FileResponse, NodeResponse, UploadResponse
 from bunkr.api.upload import Chunk, FileUpload
 from bunkr.logger import UPLOAD_DETAIL, utc_now
+from bunkr.summary import UploadSummary
 from bunkr.verification import (
+    check_uploads,
     deduplicate_uploads,
     matches_upload,
     missing_uploads,
     pending_uploads,
-    verify_uploads,
 )
 
 if TYPE_CHECKING:
@@ -121,6 +122,7 @@ class BunkrUploader(ApiProxy):
     config: Config
     upload_callback: Callable[[FileUploadResult], None] = lambda _: None
     cooldown_dir: Path | None = None
+    summary: UploadSummary = dataclasses.field(init=False, default_factory=UploadSummary)
 
     _api: BunkrAPI = dataclasses.field(init=False)
     _sem: asyncio.BoundedSemaphore = dataclasses.field(init=False)
@@ -255,10 +257,7 @@ class BunkrUploader(ApiProxy):
             else:
                 if response is None:
                     continue
-                result = FileUploadResult(item.file, response)
-                self.upload_callback(result)
-                progress.resolved(item.file, response.success)
-                outcomes[index] = result
+                outcomes[index] = self._record_result(item.file, response)
             del pending[index]
 
     async def _check_pending(
@@ -707,6 +706,7 @@ class BunkrUploader(ApiProxy):
         async def _prepare_upload(path: Path) -> FileUpload | None:
             try:
                 if path.suffix.casefold() in info.stripTags.blacklistExtensions:
+                    self.summary.failed += 1
                     logger.error(f"File '{path}' has blacklisted extension: {path.suffix}")
                     return
 
@@ -718,6 +718,7 @@ class BunkrUploader(ApiProxy):
 
                 upload = await asyncio.to_thread(FileUpload.create, path, size)
             except Exception:
+                self.summary.failed += 1
                 logger.exception(f"Unable to prepare upload of '{path}'")
                 return
 
@@ -770,14 +771,19 @@ class BunkrUploader(ApiProxy):
         self, path: Path, *, recurse: bool = False, album: str | None = None
     ) -> list[FileUploadResult]:
         """Send only missing files and return results for attempted uploads."""
+        album = album or self.config.album
+        self.summary = UploadSummary(
+            album=album, album_id=str(self.config.album_id) if self.config.album_id else None
+        )
         files = await self._prepare_uploads(path, recurse=recurse)
+        self.summary.rejected = len(self._oversized)
+        self.summary.total = len(files) + self.summary.rejected + self.summary.failed
         if not files:
             if not self._oversized:
                 logger.error("No files left to upload")
             return []
 
         album_id = None
-        album = album or self.config.album
         if self.config.album_id is not None:
             if album is not None:
                 raise UploadSyncError("Choose an album by name or ID, not both. No files sent.")
@@ -793,7 +799,10 @@ class BunkrUploader(ApiProxy):
         if album_id is not None:
             logger.debug(f"album id: '{album_id}'")
 
+        self.summary.album = album
+        self.summary.album_id = album_id
         files_to_upload = await self._sync_uploads(files, album_id)
+        self.summary.skipped = len(files) - len(files_to_upload)
         if not files_to_upload:
             return []
 
@@ -803,8 +812,8 @@ class BunkrUploader(ApiProxy):
         with progress.new_progress(
             len(files_to_upload),
             album or "Unassigned uploads",
-            len(files) - len(files_to_upload),
-            rejected=len(self._oversized),
+            self.summary.skipped,
+            rejected=self.summary.rejected,
         ):
             async with asyncio.TaskGroup() as tg:
                 for file in files_to_upload:
@@ -848,7 +857,9 @@ class BunkrUploader(ApiProxy):
 
     async def verify(self, results: list[FileUploadResult]) -> bool:
         with progress.verifying(any(result.result.success for result in results)):
-            return await verify_uploads(self._api, results, initial_ids=self._initial_ids)
+            report = await check_uploads(self._api, results, initial_ids=self._initial_ids)
+        self.summary.verification = report
+        return report is not None and report.ok
 
     async def _try_upload(
         self,
@@ -898,6 +909,14 @@ class BunkrUploader(ApiProxy):
         if previous is not None and not previous.deferred and not response.success:
             # A rejected retry says nothing about the original uncertain write.
             return previous
+        return self._record_result(upload, response)
+
+    def _record_result(self, upload: FileUpload, response: UploadResponse) -> FileUploadResult:
+        """Record the same final outcome for the summary, JSONL and live display."""
+        if response.success:
+            self.summary.uploaded += 1
+        else:
+            self.summary.failed += 1
         result = FileUploadResult(upload, response)
         self.upload_callback(result)
         progress.resolved(upload, response.success)

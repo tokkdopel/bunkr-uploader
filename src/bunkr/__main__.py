@@ -1,5 +1,6 @@
 import logging
 from pathlib import Path
+from time import monotonic
 from typing import Annotated
 
 from cyclopts import App, Parameter
@@ -20,6 +21,7 @@ install(width=200)
 
 
 async def _upload(path: Path, recurse: bool, config: Config) -> None:
+    started = monotonic()
     async with setup_logger() as json_logger:
         logger.debug(f'Uploading "{path}"')
         logger.debug("Using params: %s", config.model_dump_json(exclude={"token"}))
@@ -33,6 +35,8 @@ async def _upload(path: Path, recurse: bool, config: Config) -> None:
                     verified = await client.verify(results)
                 finally:
                     client.log_rejections()
+                    if CONSOLE.is_interactive and client.summary.total:
+                        CONSOLE.print(client.summary.panel(CONSOLE.width, monotonic() - started))
         except (UploadSyncError, NodeUnavailableError) as exc:
             logger.error("%s", exc)
             raise SystemExit(1) from None

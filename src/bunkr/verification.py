@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import logging
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from itertools import chain
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
@@ -177,13 +178,33 @@ def _match_uploads(
     return missing, mismatches, used
 
 
+@dataclass(frozen=True, slots=True)
+class Verification:
+    present: int
+    verified_bytes: int
+    missing: int = 0
+    mismatches: int = 0
+    extra: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return not (self.missing or self.mismatches or self.extra)
+
+
 async def verify_uploads(
     api: BunkrAPI, results: list[FileUploadResult], *, initial_ids: set[int] | None = None
 ) -> bool:
-    """Check accepted uploads without retrying any writes or changing album membership."""
+    report = await check_uploads(api, results, initial_ids=initial_ids)
+    return report is not None and report.ok
+
+
+async def check_uploads(
+    api: BunkrAPI, results: list[FileUploadResult], *, initial_ids: set[int] | None = None
+) -> Verification | None:
+    """Return the final destination check, or None if the listing was incomplete."""
     accepted = [result for result in results if result.result.success]
     if not accepted:
-        return True
+        return Verification(0, 0)
 
     album_id = accepted[0].file.album_id
     destination = f"album {album_id}" if album_id else "unassigned uploads"
@@ -200,7 +221,7 @@ async def verify_uploads(
         except (ClientError, TimeoutError, ValueError) as exc:
             if attempt:
                 logger.error("Verification incomplete for %s (%s)", destination, type(exc).__name__)
-                return False
+                return None
         else:
             if initial_ids is not None:
                 remote = [row for row in remote if row.id not in initial_ids]
@@ -226,14 +247,25 @@ async def verify_uploads(
             result.file.size,
             size,
         )
+    report = Verification(
+        present=len(accepted) - len(missing) - len(mismatches),
+        verified_bytes=(
+            sum(r.file.size for r in accepted)
+            - sum(r.file.size for r in missing)
+            - sum(r.file.size for r, _ in mismatches)
+        ),
+        missing=len(missing),
+        mismatches=len(mismatches),
+        extra=len(extra),
+    )
     logger.info(
         "Verified %s | Present: %d/%d | Missing: %d%s",
         destination,
-        len(accepted) - len(missing) - len(mismatches),
+        report.present,
         len(accepted),
-        len(missing),
-        f" | Size mismatch: {len(mismatches)}" if mismatches else "",
+        report.missing,
+        f" | Size mismatch: {report.mismatches}" if report.mismatches else "",
     )
     if extra:
         logger.warning("Possible duplicates: %d additional matching destination IDs.", len(extra))
-    return not missing and not mismatches and not extra
+    return report

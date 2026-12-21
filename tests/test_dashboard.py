@@ -242,6 +242,7 @@ class DashboardIntegrationTests(unittest.IsolatedAsyncioTestCase):
             patch.object(Path, "cwd", return_value=folder),
             patch("bunkr.__main__.cache_directory", return_value=folder / "cooldown"),
             patch("bunkr.logger.CONSOLE", console),
+            patch("bunkr.__main__.CONSOLE", console),
             patch.object(progress, "CONSOLE", console),
             patch.object(BunkrAPI, "connect"),
             patch.object(
@@ -287,6 +288,7 @@ class DashboardIntegrationTests(unittest.IsolatedAsyncioTestCase):
         for delay, screen in waits:
             self.assertIn("30/33", screen)
             self.assertIn("Pending 3", screen)
+            self.assertNotIn("Upload Summary", screen)
             self.assertIn(f"in {delay:g}s", screen)
             self.assertNotIn("Retrying", screen)
         self.assertIn("Next destination check", waits[0][1])
@@ -295,6 +297,12 @@ class DashboardIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Retrying 1 pending file", output)
         self.assertIn("Recovered 3", output)
         self.assertIn("Present: 33/33", output)
+        self.assertEqual(output.count("Upload Summary"), 1)
+        summary = output.split("Upload Summary")[-1]
+        self.assertRegex(summary, r"Uploaded +33\b")
+        self.assertRegex(summary, r"Verified +33/33")
+        self.assertRegex(summary, r"Total size +330 bytes")
+        self.assertNotIn("Pending", summary)
 
     async def test_interactive_batch_keeps_links_in_logs(self):
         output = await self.run_batch(interactive=True)
@@ -302,6 +310,8 @@ class DashboardIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("first.example", output)
         self.assertIn("Present: 3/3", output)
         self.assertIn(".results.jsonl", output)
+        self.assertLess(output.index("Present: 3/3"), output.index("Upload Summary"))
+        self.assertLess(output.index("Upload Summary"), output.index(".results.jsonl"))
         self.assertNotIn("server =", output)
         self.assertNotIn("success: True", output)
 
@@ -317,14 +327,20 @@ class DashboardIntegrationTests(unittest.IsolatedAsyncioTestCase):
         output = await self.run_batch(interactive=True, fail=True)
         self.assertIn("photo-2.jpg: success: False", output)
         self.assertIn("Present: 2/2", output)
+        summary = output.split("Upload Summary")[-1]
+        self.assertRegex(summary, r"Failed +1\b")
+        self.assertRegex(summary, r"Verified +2/2")
+        self.assertRegex(summary, r"Total size +20 bytes")
 
     async def test_single_file_keeps_link(self):
         output = await self.run_batch(interactive=True, count=1)
         self.assertIn("https://example.test/f/photo-0.jpg", output)
+        self.assertRegex(output, r"Verified +1/1")
 
     async def test_redirected_batch_keeps_plain_details(self):
         output = await self.run_batch(interactive=False)
         self.assertNotIn("BUNKR", output)
+        self.assertNotIn("Upload Summary", output)
         self.assertNotIn("\x1b", output)
         self.assertEqual(output.count("server ="), 3)
         self.assertEqual(output.count("success: True"), 3)

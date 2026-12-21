@@ -21,6 +21,8 @@ again to send only the files missing from your destination.
 ![Live upload panel with two transfers and recent activity](assets/upload-panel.png)
 
 The panel adapts to your terminal and shows when pending uploads will be checked.
+The final summary separates accepted uploads from verified files. Total size and
+average speed count verified bytes once, including retry time in the average.
 For batches, open the JSONL file shown at the end to find individual links.
 
 ## Installation
