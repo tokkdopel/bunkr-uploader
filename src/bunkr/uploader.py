@@ -822,6 +822,10 @@ class BunkrUploader(ApiProxy):
     ) -> list[FileUploadResult]:
         """Send only missing files and return results for attempted uploads."""
         album = album or self.config.album
+        if self.config.auto_album:
+            if album is not None:
+                raise UploadSyncError("Use --auto-album without an explicit album name.")
+            album = await asyncio.to_thread(_folder_album_name, path)
         self.summary = UploadSummary(
             album=album, album_id=str(self.config.album_id) if self.config.album_id else None
         )
@@ -971,6 +975,14 @@ class BunkrUploader(ApiProxy):
         self.upload_callback(result)
         progress.resolved(upload, response.success)
         return result
+
+
+def _folder_album_name(path: Path) -> str:
+    # Resolve "." and ".." but keep a named symlink's own name.
+    name = path.resolve().name if path.name in ("", "..") else path.name
+    if not name.strip() or not path.is_dir():
+        raise UploadSyncError("--auto-album requires an existing folder with a name.")
+    return name
 
 
 def _get_files(path: Path, *, recurse: bool) -> list[Path]:

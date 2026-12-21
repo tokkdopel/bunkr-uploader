@@ -14,6 +14,9 @@ class Config(BaseModel, defer_build=True):
     album_id: Annotated[int | None, Parameter(alias="-a")] = Field(default=None, gt=0)
     "Numeric ID of an existing album in your account. Use instead of --album."
 
+    auto_album: Annotated[bool, Parameter(negative_bool=[])] = False
+    "Create or reuse an album named after the input folder. Use instead of -n or -a."
+
     concurrent_uploads: Annotated[int, Parameter(alias="-c")] = Field(2, gt=0, le=50)
     "Maximum parallel uploads to do at once"
 
@@ -42,4 +45,11 @@ class Config(BaseModel, defer_build=True):
         digits = str(value)
         if not digits.isascii() or not digits.isdecimal():
             raise ValueError("Album ID must be a positive integer.")
+        return value
+
+    @field_validator("auto_album")
+    @classmethod
+    def validate_auto_album(cls, value: bool, info: ValidationInfo) -> bool:
+        if value and (info.data.get("album") is not None or info.data.get("album_id") is not None):
+            raise ValueError("Use --auto-album without --album (-n) or --album-id (-a).")
         return value

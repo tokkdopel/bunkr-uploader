@@ -6,8 +6,8 @@ before sending files and leaves existing uploads in place.
 
 ## Features
 
-- **Album uploads.** Create or select an album by name, target an existing
-  album by ID, or upload without an album. Include subfolders with `--recurse`.
+- **Album uploads.** Use the folder name, specify an album name or ID,
+  or upload without an album. Include subfolders with `--recurse`.
 - **One-way sync.** Skip remote matches by filename and size, and compare
   same-size local files by content to avoid uploading duplicate copies.
 - **Large files.** Upload in parallel or one file at a time. The uploader
@@ -67,6 +67,13 @@ bunkr upload -n "Summer trip" "D:\Photos\Summer trip"
 
 To target an existing album by its numeric dashboard ID, replace `-n "Summer trip"`
 with `-a 123456`. If the ID is missing from your account, the upload stops.
+
+**Use the folder name** with `--auto-album`. This creates or reuses the album
+`Summer trip`. With `--recurse`, files from all subfolders go into that same album.
+
+```bat
+bunkr upload --auto-album --recurse "D:\Photos\Summer trip"
+```
 
 **Include subfolders** in the same album with `--recurse`. This example runs
 two uploads at a time and waits three seconds between failed attempts.
@@ -238,6 +245,7 @@ in the current working directory. Folder uploads skip these files and
 | `-t`, `--token` | Bunkr API token | `BUNKR_TOKEN` environment variable |
 | `-n`, `--album` | Album name | No album |
 | `-a`, `--album-id` | Existing album ID, mutually exclusive with `-n` | Unset |
+| `--auto-album` | Use the input folder's name. Cannot be combined with `-n` or `-a`. | Off |
 | `--public`, `--no-public` | Enable or disable the public link and public listing for new albums. | Enabled |
 | `--recurse` | Include files in subfolders | Off |
 | `-c`, `--concurrent-uploads` | Number of parallel uploads (1–50) | 2 |
