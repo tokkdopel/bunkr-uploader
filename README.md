@@ -1,22 +1,21 @@
 # Bunkr Uploader
 
 Upload files and folders to Bunkr from the command line. Run the same command
-again to send only the files missing from your destination.
+again to pick up where you left off. The uploader checks the destination
+before sending files and leaves existing uploads in place.
 
 ## Features
 
-- Upload a single file, a folder, or a folder and all its subfolders.
-- Create an album by name or add files to an existing one.
-- Upload files in parallel and split large files into chunks automatically.
-- Set separate attempt limits for files and chunks.
-- Switch servers after HTTP 502 when restarting the file is safe.
-- Remember five-minute server cooldowns across CLI runs.
-- Recheck pending files before one automatic retry on another server.
-- Retry uploads rejected with HTTP 413 using smaller chunks.
-- Check uncertain uploads against the destination and pause the queue during server lookup timeouts.
-- Track the batch, active transfers and recent activity in one live terminal panel.
-- Skip files already in the destination without relying on local logs.
-- Verify new uploads against the destination and save per-file results in JSONL.
+- **Album uploads.** Create or select an album by name, target an existing
+  album by ID, or upload without an album. Include subfolders with `--recurse`.
+- **One-way sync.** Skip remote matches by filename and size, and compare
+  same-size local files by content to avoid uploading duplicate copies.
+- **Large files.** Upload in parallel or one file at a time. The uploader
+  splits large files into chunks and reduces chunk size after HTTP 413.
+- **Recovery.** Switch servers after HTTP 502 when safe, avoid servers with
+  recurring failures and check pending uploads before retrying.
+- **Verification.** Follow active transfers in the terminal, see which files
+  reached the destination and find individual links in the JSONL results.
 
 ![Live upload panel with two transfers and recent activity](assets/upload-panel.png)
 
@@ -27,10 +26,10 @@ For batches, open the JSONL file shown at the end to find individual links.
 
 ## Installation
 
-You need Python 3.11 or later, pip, and Git. Install this fork directly from GitHub.
+You need Python 3.11 or later, pip and Git. Install Bunkr Uploader from GitHub.
 
 ```shell
-python -m pip install "git+https://github.com/tokkdopel/bunkr.git@master"
+python -m pip install "git+https://github.com/tokkdopel/bunkr-uploader.git@master"
 bunkr upload --help
 ```
 
@@ -41,7 +40,7 @@ reinstalls the latest code from `master` and its dependencies, even when
 the package version is unchanged.
 
 ```shell
-python -m pip install --upgrade --force-reinstall "git+https://github.com/tokkdopel/bunkr.git@master"
+python -m pip install --upgrade --force-reinstall "git+https://github.com/tokkdopel/bunkr-uploader.git@master"
 ```
 
 ## Usage
@@ -257,12 +256,15 @@ content. These settings do not guarantee that individual file links are private.
 
 ## Acknowledgments
 
-This project is a fork of [NTFSvolume/bunkr](https://github.com/NTFSvolume/bunkr),
-based on the original work by [alexmi256](https://github.com/alexmi256/bunkrr-uploader).
+Bunkr Uploader builds on [NTFSvolume/bunkr](https://github.com/NTFSvolume/bunkr)
+and the original [bunkrr-uploader](https://github.com/alexmi256/bunkrr-uploader)
+by [Alex Mihailescu (@alexmi256)](https://github.com/alexmi256).
 
-Thanks to [Rob (@rob-oppen)](https://github.com/rob-oppen) for
-[bunkr-uploader](https://github.com/rob-oppen/bunkr-uploader), which inspired
-the remote album checks used for one-way sync and upload verification.
+Thanks to [Rob (@rob-oppen)](https://github.com/rob-oppen). His
+[Bunkr uploader](https://github.com/rob-oppen/bunkr-uploader) inspired the
+remote album checks used for one-way sync and upload verification.
+
+Maintained by [@tokkdopel](https://github.com/tokkdopel).
 
 ## License
 

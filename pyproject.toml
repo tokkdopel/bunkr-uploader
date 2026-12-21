@@ -1,13 +1,13 @@
 [project]
 name = "bunkr"
 authors = [{name = "NTFSvolume", email = "NTFSvolume@proton.me"}]
+maintainers = [{name = "tokkdopel"}]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Intended Audience :: End Users/Desktop",
-    "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.11",
@@ -22,11 +22,15 @@ dependencies = [
     "cyclopts>=4.10.0",
     "pydantic>=2.11"
 ]
-description = "Async Bunkr uploader"
+description = "Upload files and folders to Bunkr from the command line with one-way album sync, automatic retries and upload verification."
 license = "MIT"
+license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.11"
 version = "0.1.4"
+
+[project.urls]
+Repository = "https://github.com/tokkdopel/bunkr-uploader"
 
 [project.scripts]
 bunkr = "bunkr.__main__:app"
