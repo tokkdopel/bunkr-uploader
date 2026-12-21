@@ -54,6 +54,8 @@ _NODE_ATTEMPTS = 3
 _VISIBILITY_DELAYS = (1, 2, 4)
 _GATEWAY_VISIBILITY_DELAYS = (*_VISIBILITY_DELAYS, 8)
 _RECHECK_DELAY = 8
+_RECOVERY_BATCH_WINDOW = 0.1
+_PENDING_CHECK_INTERVAL = 60.0
 _RECOVERY_TIMEOUT = 180
 _COOLDOWN_THRESHOLD = 3
 _MAX_RETRY_CHUNK_SIZE = 5 * 1024 * 1024
@@ -108,6 +110,8 @@ class _PendingUpload:
     gateway: bool = False
     unsafe: bool = False
     problem: str | None = None
+    pending_since: float = 0.0
+    retry_closed: bool = False
 
     @property
     def deferred(self) -> bool:
@@ -115,6 +119,14 @@ class _PendingUpload:
 
 
 _Outcome = FileUploadResult | _PendingUpload | None
+
+
+@dataclasses.dataclass(slots=True)
+class _PeriodicRecovery:
+    tasks: asyncio.TaskGroup = dataclasses.field(default_factory=asyncio.TaskGroup)
+    pending: dict[int, _PendingUpload] = dataclasses.field(default_factory=dict)
+    ready: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    slot_ready: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
 
 
 @dataclasses.dataclass(slots=True)
@@ -137,7 +149,11 @@ class BunkrUploader(ApiProxy):
     _pending_names: Counter[tuple[str, int]] = dataclasses.field(
         init=False, default_factory=Counter
     )
+    _retry_owners: Counter[tuple[str, int]] = dataclasses.field(init=False, default_factory=Counter)
     _sync_error: UploadSyncError | None = dataclasses.field(init=False, default=None)
+    _retry_blocked: bool = dataclasses.field(init=False, default=False)
+    _periodic: _PeriodicRecovery | None = dataclasses.field(init=False, default=None)
+    _listing_lock: asyncio.Lock = dataclasses.field(init=False, default_factory=asyncio.Lock)
 
     def __post_init__(self) -> None:
         self._api = BunkrAPI(
@@ -250,9 +266,12 @@ class BunkrUploader(ApiProxy):
         outcomes: list[_Outcome],
         pending: dict[int, _PendingUpload],
         remote: list[ListedUpload],
+        *,
+        indices: list[int] | None = None,
     ) -> None:
         unnamed = {row.size for row in remote if not (row.original or row.name)}
-        for index, item in list(pending.items()):
+        for index in list(pending) if indices is None else indices:
+            item = pending[index]
             if item.file.size in unnamed or any(
                 row.id in self._initial_ids and matches_upload(item.file, row) for row in remote
             ):
@@ -272,8 +291,21 @@ class BunkrUploader(ApiProxy):
                 outcomes[index] = self._record_result(item.file, response)
             del pending[index]
 
+    def _recovery_phase(self, phase: str, detail: str, *, delay: float | None = None) -> None:
+        if self._periodic:
+            progress.note(phase, detail)
+        elif delay is None:
+            progress.phase(phase, detail)
+        else:
+            progress.phase(phase, detail, delay=delay)
+
     async def _check_pending(
-        self, outcomes: list[_Outcome], pending: dict[int, _PendingUpload], album_id: str | None
+        self,
+        outcomes: list[_Outcome],
+        pending: dict[int, _PendingUpload],
+        album_id: str | None,
+        *,
+        once: bool = False,
     ) -> None:
         """Share one paginated listing per check across all uncertain writes."""
         logger.info(
@@ -282,7 +314,7 @@ class BunkrUploader(ApiProxy):
         failures = iter(API_BACKOFF)
         round_number = 0
         while pending:
-            progress.phase("Checking", "Checking destination for pending uploads")
+            self._recovery_phase("Checking", "Checking destination for pending uploads")
             try:
                 remote = await self._api.list_uploads(album_id)
             except (ClientError, TimeoutError, ValueError) as exc:
@@ -300,11 +332,13 @@ class BunkrUploader(ApiProxy):
                     max(delay, self.config.delay),
                 )
                 wait = max(delay, self.config.delay)
-                progress.phase("Checking", "Retry destination check", delay=wait)
+                self._recovery_phase("Checking", "Retry destination check", delay=wait)
                 await asyncio.sleep(wait)
                 continue
 
             self._apply_listing(outcomes, pending, remote)
+            if once:
+                return
             delays = (
                 _GATEWAY_VISIBILITY_DELAYS
                 if any(p.gateway for p in pending.values())
@@ -313,24 +347,29 @@ class BunkrUploader(ApiProxy):
             if not pending or round_number >= len(delays):
                 return
             wait = max(delays[round_number], self.config.delay)
-            progress.phase("Checking", "Next destination check", delay=wait)
+            self._recovery_phase("Checking", "Next destination check", delay=wait)
             await asyncio.sleep(wait)
             round_number += 1
 
     async def _recovery_servers(
-        self, pending: dict[int, _PendingUpload], eligible: list[int]
+        self, pending: dict[int, _PendingUpload], eligible: list[int], outcomes: list[_Outcome]
     ) -> AsyncGenerator[dict[int, URL]]:
         """Give only files without a usable node one final selection pass."""
-        width = self.config.concurrent_uploads
         for final in (False, True):
             detail = "Final server selection" if final else "Selecting upload servers"
             if final and self.config.delay:
-                progress.phase("Round 2", detail, delay=self.config.delay)
+                self._recovery_phase("Round 2", detail, delay=self.config.delay)
                 await asyncio.sleep(self.config.delay)
 
             unavailable = []
-            for start in range(0, len(eligible), width):
-                progress.phase("Round 2", detail)
+            start = 0
+            while start < len(eligible):
+                # During dispatch the available capacity can change in either
+                # direction. Select candidates now and reserve slots at preflight.
+                width = self.config.concurrent_uploads
+                if not self._periodic:
+                    width = max(1, width - outcomes.count(None))
+                self._recovery_phase("Round 2", detail)
                 servers = {}
                 for index in eligible[start : start + width]:
                     item = pending.get(index)
@@ -353,6 +392,7 @@ class BunkrUploader(ApiProxy):
                         unavailable.append(index)
                     else:
                         servers[index] = server
+                start += width
                 if servers:
                     yield servers
                     if self._nodes_offline or self._sync_error:
@@ -363,105 +403,227 @@ class BunkrUploader(ApiProxy):
             if not eligible:
                 return
 
-    async def _second_round(
+    async def _preflight(
         self, outcomes: list[_Outcome], pending: dict[int, _PendingUpload], album_id: str | None
-    ) -> dict[int, _PendingUpload]:
-        """Start deferred files and retry uncertain writes on a different node."""
-        # An empty listing cannot distinguish two files with overlapping names.
-        owners = Counter(
-            (name, item.file.size)
-            for item in outcomes
-            if item is not None
-            for name in {unquote(item.file.name), unquote(item.file.upload_name)}
-        )
-        eligible = [
-            i
-            for i, item in pending.items()
-            if not item.unsafe
-            and item.attempts < self.config.retries
-            and (
-                item.deferred
-                or all(
-                    owners[unquote(n), item.file.size] == 1
-                    for n in {item.file.name, item.file.upload_name}
-                )
-            )
-        ]
-        uncertain = {}
-        waited = all(item.deferred for item in pending.values())
-        async for servers in self._recovery_servers(pending, eligible):
-            # Recheck immediately before each group of parallel writes. A late
-            # commit can become visible while another file is being retried.
-            if not waited:
-                wait = max(_RECHECK_DELAY, self.config.delay)
-                progress.phase("Round 2", "Pre-upload check", delay=wait)
-                await asyncio.sleep(wait)
-                waited = True
-            progress.phase("Round 2", "Checking destination before upload")
+    ) -> bool:
+        """Refresh once if the listing predates a concurrent acceptance."""
+        for attempt in range(2):
+            # Dispatch can append new first attempts while the listing is read.
+            accepted_before = {
+                id(r) for r in outcomes if isinstance(r, FileUploadResult) and r.result.success
+            }
+            indices = list(pending)
             try:
                 remote = await self._api.list_uploads(album_id)
             except (ClientError, TimeoutError, ValueError):
                 logger.warning("Destination check unavailable. Skipping remaining retries.")
+                return False
+            self._apply_listing(outcomes, pending, remote, indices=indices)
+            if self._nodes_offline or self._sync_error:
+                return False
+            if not self._initial_ids.issubset({row.id for row in remote}):
                 break
-            self._apply_listing(outcomes, pending, remote)
             accepted = [r for r in outcomes if isinstance(r, FileUploadResult) and r.result.success]
             new_rows = [row for row in remote if row.id not in self._initial_ids]
-            if not self._initial_ids.issubset({row.id for row in remote}) or missing_uploads(
-                accepted, new_rows
-            ):
-                logger.warning("Destination listing changed. Skipping remaining retries.")
+            missing = missing_uploads(accepted, new_rows)
+            if not missing:
+                return True
+            # A missing earlier acceptance is unsafe even if another file just finished.
+            if attempt or any(id(r) in accepted_before for r in missing):
                 break
-            ready = {i: pending[i] for i in servers if i in pending and not pending[i].unsafe}
-            if not ready:
+        logger.warning("Destination listing changed. Skipping remaining retries.")
+        return False
+
+    def _retry_delay(self, pending: dict[int, _PendingUpload], eligible: list[int]) -> float:
+        wait = max(_RECHECK_DELAY, self.config.delay)
+        if not self._periodic:
+            return wait
+
+        # The periodic read replaces the visibility rounds. A younger member
+        # of the cohort still needs its full visibility and recheck window.
+        deadline = 0.0
+        for index in eligible:
+            item = pending.get(index)
+            if item is None or item.deferred:
                 continue
-            deferred = sum(item.deferred for item in ready.values())
+            delays = _GATEWAY_VISIBILITY_DELAYS if item.gateway else _VISIBILITY_DELAYS
+            visibility = sum(max(delay, self.config.delay) for delay in delays)
+            deadline = max(deadline, item.pending_since + visibility + wait)
+        return max(0.0, deadline - monotonic())
+
+    def _release_slot(self) -> None:
+        self._sem.release()
+        if self._periodic:
+            self._periodic.slot_ready.set()
+
+    async def _retry_group(
+        self,
+        outcomes: list[_Outcome],
+        pending: dict[int, _PendingUpload],
+        album_id: str | None,
+        servers: dict[int, URL],
+        uncertain: dict[int, _PendingUpload],
+    ) -> bool:
+        """Consume as many selected servers as can start with one fresh preflight."""
+
+        async def retry(index: int, item: _PendingUpload, server: URL) -> None:
+            result = await self._try_upload(item.file, album_id, previous=item, server=server)
+            if result is not None:
+                outcomes[index] = result
+            if isinstance(result, _PendingUpload):
+                if self._periodic:
+                    result.retry_closed = not result.deferred
+                    result.pending_since = monotonic()
+                    pending[index] = result
+                    self._periodic.ready.set()
+                elif not result.deferred:
+                    uncertain[index] = result
+
+        await self._sem.acquire()
+        reserved = 1
+        try:
+            async with self._listing_lock:
+                if self._nodes_offline or self._sync_error or self._retry_blocked:
+                    return False
+                # A periodic read may have confirmed the entire group while it waited.
+                if not any(i in pending and not pending[i].unsafe for i in servers):
+                    servers.clear()
+                    return True
+                self._recovery_phase("Round 2", "Checking destination before upload")
+                if not await self._preflight(outcomes, pending, album_id):
+                    self._retry_blocked = True
+                    return False
+
+            # Never wait for another slot after reading the destination. Leave
+            # the remaining candidates for a fresh check when capacity returns.
+            ready = {}
+            for index in list(servers):
+                item = pending.get(index)
+                if item is None or item.unsafe:
+                    del servers[index]
+                    continue
+                if ready:
+                    if self._sem.locked():
+                        break
+                    await self._sem.acquire()
+                    reserved += 1
+                ready[index] = servers.pop(index)
+            if not ready:
+                return True
+
+            deferred = sum(pending[i].deferred for i in ready)
             if 0 < deferred < len(ready):
                 detail = f"Retrying {len(ready) - deferred}  /  Starting {deferred} deferred"
             else:
                 action = "Uploading" if deferred else "Retrying"
                 noun = "file" if len(ready) == 1 else "files"
                 detail = f"{action} {len(ready)} pending {noun}"
-            progress.phase("Round 2", detail)
+            self._recovery_phase("Round 2", detail)
             logger.info("Retrying %d pending upload(s).", len(ready), extra=UPLOAD_DETAIL)
             async with asyncio.TaskGroup() as tg:
-                tasks = {}
-                for index, item in ready.items():
-                    await self._sem.acquire()
-                    tasks[index] = tg.create_task(
-                        self._try_upload(item.file, album_id, previous=item, server=servers[index])
-                    )
-            for index, task in tasks.items():
-                del pending[index]
-                result = task.result()
-                if result is not None:
-                    outcomes[index] = result
-                if isinstance(result, _PendingUpload) and not result.deferred:
-                    uncertain[index] = result
+                uploads = self._periodic.tasks if self._periodic else tg
+                for index, server in ready.items():
+                    # Only waiting writes belong in a destination check. An active
+                    # retry owns its outcome until it returns.
+                    item = pending.pop(index)
+                    task = uploads.create_task(retry(index, item, server))
+                    task.add_done_callback(lambda _: self._release_slot())
+                    reserved -= 1
+        finally:
+            # A failed or cancelled preflight has no upload task to release its slot.
+            for _ in range(reserved):
+                self._release_slot()
+        return True
+
+    async def _second_round(
+        self, outcomes: list[_Outcome], pending: dict[int, _PendingUpload], album_id: str | None
+    ) -> dict[int, _PendingUpload]:
+        """Start deferred files and retry uncertain writes on a different node."""
+        eligible = [
+            i
+            for i, item in pending.items()
+            if not item.unsafe
+            and not item.retry_closed
+            and item.attempts < self.config.retries
+            and (
+                item.deferred
+                or all(
+                    self._retry_owners[unquote(n), item.file.size] == 1
+                    for n in {item.file.name, item.file.upload_name}
+                )
+            )
+        ]
+        uncertain = {}
+        waited = all(item.deferred or item.retry_closed for item in pending.values())
+        if self._periodic:
+            # Reserve this recovery pass before yielding to another check. Keep
+            # waiting candidates visible until their upload actually starts.
+            for index in eligible:
+                pending[index].retry_closed = True
+            pending = self._periodic.pending
+        async for servers in self._recovery_servers(pending, eligible, outcomes):
+            # Recheck immediately before each group of parallel writes. A late
+            # commit can become visible while another file is being retried.
+            if not waited:
+                wait = self._retry_delay(pending, eligible)
+                if wait or not self._periodic:
+                    self._recovery_phase("Round 2", "Pre-upload check", delay=wait)
+                    await asyncio.sleep(wait)
+                waited = True
+            while servers:
+                if not await self._retry_group(outcomes, pending, album_id, servers, uncertain):
+                    return uncertain
+        if self._periodic:
+            # No usable server means a deferred file still has its first send.
+            for index in eligible:
+                item = pending.get(index)
+                if item is not None and item.deferred:
+                    item.retry_closed = False
         return uncertain
 
-    async def _recover_pending(self, outcomes: list[_Outcome], album_id: str | None) -> None:
-        pending = {
-            i: item
-            for i, item in enumerate(outcomes)
-            if isinstance(item, _PendingUpload) and not item.deferred
-        }
+    async def _recover_pending(
+        self,
+        outcomes: list[_Outcome],
+        album_id: str | None,
+        group: dict[int, _PendingUpload] | None = None,
+        *,
+        early: bool = False,
+    ) -> None:
+        # A slower first attempt may turn pending while this group is checking.
+        # Give it its own visibility window, without reopening earlier retries.
+        if group is None:
+            group = {i: r for i, r in enumerate(outcomes) if isinstance(r, _PendingUpload)}
+        pending = {i: item for i, item in group.items() if self._periodic or not item.deferred}
         if pending:
             async with asyncio.timeout(_RECOVERY_TIMEOUT):
-                await self._check_pending(outcomes, pending, album_id)
-        pending.update(
-            {
-                i: item
-                for i, item in enumerate(outcomes)
-                if isinstance(item, _PendingUpload) and item.deferred
-            }
-        )
+                await self._check_pending(
+                    outcomes, pending, album_id, once=self._periodic is not None
+                )
+        if self._periodic:
+            for index in group.keys() - pending.keys():
+                del self._periodic.pending[index]
+        else:
+            pending.update({i: item for i, item in group.items() if item.deferred})
         # A retry needs the baseline captured by the initial destination sync.
-        if pending and self._pending_names and not self._nodes_offline and not self._sync_error:
+        if (
+            pending
+            and self._pending_names
+            and not self._nodes_offline
+            and not self._sync_error
+            and not self._retry_blocked
+        ):
+            if self._periodic:
+                self._periodic.tasks.create_task(self._second_round(outcomes, pending, album_id))
+                return
             uncertain = await self._second_round(outcomes, pending, album_id)
             if uncertain:
                 async with asyncio.timeout(_RECOVERY_TIMEOUT):
                     await self._check_pending(outcomes, uncertain, album_id)
 
+        # Exhaustion belongs to the file. Report it only after all groups had
+        # their chance, leaving destination and API failures as global stops.
+        if early:
+            return
         problems = []
         for item in outcomes:
             if not isinstance(item, _PendingUpload):
@@ -806,6 +968,12 @@ class BunkrUploader(ApiProxy):
         self._pending_names = Counter(
             (name, f.size) for f in files_to_upload for name in {f.name, f.upload_name}
         )
+        # Include in-flight files when checking for ambiguous encoded aliases.
+        self._retry_owners = Counter(
+            (name, f.size)
+            for f in files_to_upload
+            for name in {unquote(f.name), unquote(f.upload_name)}
+        )
         duplicates = len(pending) - len(files_to_upload)
         logger.info(
             "Sync %s | Skipped: %d | To upload: %d%s%s",
@@ -862,7 +1030,100 @@ class BunkrUploader(ApiProxy):
 
         self._nodes_offline = False
         self._sync_error = None
-        tasks: list[asyncio.Task[_Outcome]] = []
+        self._retry_blocked = False
+        outcomes: list[_Outcome] = []
+        active: set[asyncio.Task[None]] = set()
+        periodic = _PeriodicRecovery()
+        pending = periodic.pending
+        dispatched = asyncio.Event()
+
+        async def send(index: int, file: FileUpload) -> None:
+            result = await self._try_upload(file, album_id)
+            outcomes[index] = result
+            if isinstance(result, _PendingUpload):
+                result.pending_since = monotonic()
+                pending[index] = result
+                periodic.ready.set()
+
+        async def recover(*, early: bool = False) -> None:
+            group = dict(sorted(pending.items()))
+            if early and not self._periodic:
+                # Leave exhausted periodic writes for one last check at EOF.
+                group = {i: item for i, item in group.items() if not item.retry_closed}
+            try:
+                await self._recover_pending(outcomes, album_id, group, early=early)
+            except TimeoutError:
+                self._sync_error = self._sync_error or UploadSyncError(
+                    "Verification timed out. Check the destination before resuming."
+                )
+            except UploadSyncError as exc:
+                self._sync_error = self._sync_error or exc
+
+            if early and not self._periodic:
+                for index in group:
+                    item = outcomes[index]
+                    if isinstance(item, _PendingUpload) and item.deferred:
+                        pending[index] = item
+                    else:
+                        del pending[index]
+
+        async def periodic_checks() -> None:
+            last_check = float("-inf")
+            while not dispatched.is_set() and not self._sync_error and not self._nodes_offline:
+                if not pending or (_PENDING_CHECK_INTERVAL <= 0 and not periodic.ready.is_set()):
+                    periodic.ready.clear()
+                    await periodic.ready.wait()
+                    continue
+
+                # Keep the original visibility clock separate from the shared
+                # listing cadence. Later arrivals cannot postpone an older check.
+                oldest = min(item.pending_since for item in pending.values())
+                remaining = max(oldest, last_check) + _PENDING_CHECK_INTERVAL - monotonic()
+                if remaining > 0:
+                    try:
+                        async with asyncio.timeout(remaining):
+                            await dispatched.wait()
+                            return
+                    except TimeoutError:
+                        continue
+                async with self._listing_lock:
+                    if dispatched.is_set() or self._sync_error or self._nodes_offline:
+                        return
+                    if pending:
+                        periodic.ready.clear()
+                        last_check = monotonic()
+                        await recover(early=True)
+
+        async def dispatch(tg: asyncio.TaskGroup) -> None:
+            self._periodic = periodic
+            try:
+                async with periodic.tasks:
+                    periodic.tasks.create_task(periodic_checks())
+                    for file in files_to_upload:
+                        # Only retries queue on the semaphore. Dispatch waits for
+                        # spare capacity after ready retries have claimed their slots.
+                        while self._sem.locked():
+                            periodic.slot_ready.clear()
+                            await periodic.slot_ready.wait()
+                        await self._sem.acquire()
+                        if self._nodes_offline or self._sync_error:
+                            self._release_slot()
+                            break
+                        outcomes.append(None)
+                        task = tg.create_task(send(len(outcomes) - 1, file))
+                        task.add_done_callback(lambda _: self._release_slot())
+                        active.add(task)
+                        task.add_done_callback(active.discard)
+                    # The last file may occupy the only slot for several minutes.
+                    # Keep checking until idle capacity allows immediate recovery.
+                    while active and (not pending or self._sem.locked()):
+                        periodic.slot_ready.clear()
+                        await periodic.slot_ready.wait()
+                    dispatched.set()
+                    periodic.ready.set()
+            finally:
+                self._periodic = None
+
         with progress.new_progress(
             len(files_to_upload),
             album or "Unassigned uploads",
@@ -870,24 +1131,16 @@ class BunkrUploader(ApiProxy):
             rejected=self.summary.rejected,
         ):
             async with asyncio.TaskGroup() as tg:
-                for file in files_to_upload:
-                    _ = await self._sem.acquire()
-                    if self._nodes_offline or self._sync_error:
-                        self._sem.release()
-                        break
-                    task = tg.create_task(self._try_upload(file, album_id))
-                    tasks.append(task)
+                await dispatch(tg)
+                if active and pending:
+                    # Coalesce near-simultaneous failures into one paginated check.
+                    await asyncio.wait(active, timeout=_RECOVERY_BATCH_WINDOW)
+                    if active:
+                        await recover(early=True)
+                        progress.phase("Uploading")
 
-            outcomes = [task.result() for task in tasks]
-            interrupted = len(tasks) < len(files_to_upload) or any(r is None for r in outcomes)
-            try:
-                await self._recover_pending(outcomes, album_id)
-            except TimeoutError:
-                self._sync_error = UploadSyncError(
-                    "Verification timed out. Check the destination before resuming."
-                )
-            except UploadSyncError as exc:
-                self._sync_error = exc
+            interrupted = len(outcomes) < len(files_to_upload) or any(r is None for r in outcomes)
+            await recover()
 
         results = [r for r in outcomes if isinstance(r, FileUploadResult)]
         if self._sync_error or self._nodes_offline:
@@ -948,8 +1201,6 @@ class BunkrUploader(ApiProxy):
         except Exception:
             logger.exception(f"Upload of '{upload.path}' failed")
             response = _failed_upload(upload)
-        finally:
-            self._sem.release()
 
         if isinstance(response, _PendingUpload):
             progress.pending(upload, deferred=response.deferred)
