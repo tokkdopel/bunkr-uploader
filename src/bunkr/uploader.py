@@ -305,6 +305,50 @@ class BunkrUploader(ApiProxy):
             await asyncio.sleep(wait)
             round_number += 1
 
+    async def _recovery_servers(
+        self, pending: dict[int, _PendingUpload], eligible: list[int]
+    ) -> AsyncGenerator[dict[int, URL]]:
+        """Give only files without a usable node one final selection pass."""
+        width = self.config.concurrent_uploads
+        for final in (False, True):
+            detail = "Final server selection" if final else "Selecting upload servers"
+            if final and self.config.delay:
+                progress.phase("Round 2", detail, delay=self.config.delay)
+                await asyncio.sleep(self.config.delay)
+
+            unavailable = []
+            for start in range(0, len(eligible), width):
+                progress.phase("Round 2", detail)
+                servers = {}
+                for index in eligible[start : start + width]:
+                    item = pending.get(index)
+                    if item is None or item.unsafe:
+                        continue
+                    try:
+                        server = await self._request_upload_server(previous=item.server, quiet=True)
+                    except NodeUnavailableError:
+                        return
+                    except (ClientError, TimeoutError, RuntimeError, ValueError):
+                        logger.warning(
+                            "No alternative upload server available for %s.", item.file.name
+                        )
+                        continue
+                    if server is None or (
+                        item.server is not None and server.origin() == item.server.origin()
+                    ):
+                        unavailable.append(index)
+                    else:
+                        servers[index] = server
+                if servers:
+                    yield servers
+                    if self._nodes_offline or self._sync_error:
+                        return
+
+            # A check for another group may already have resolved these files.
+            eligible = [i for i in unavailable if i in pending and not pending[i].unsafe]
+            if not eligible:
+                return
+
     async def _second_round(
         self, outcomes: list[_Outcome], pending: dict[int, _PendingUpload], album_id: str | None
     ) -> dict[int, _PendingUpload]:
@@ -329,30 +373,9 @@ class BunkrUploader(ApiProxy):
                 )
             )
         ]
-        width = self.config.concurrent_uploads
         uncertain = {}
         waited = all(item.deferred for item in pending.values())
-        for start in range(0, len(eligible), width):
-            progress.phase("Round 2", "Selecting upload servers")
-            servers = {}
-            for index in eligible[start : start + width]:
-                if index not in pending or pending[index].unsafe:
-                    continue
-                item = pending[index]
-                try:
-                    server = await self._request_upload_server(previous=item.server, quiet=True)
-                except NodeUnavailableError:
-                    return uncertain
-                except (ClientError, TimeoutError, RuntimeError, ValueError):
-                    logger.warning("No alternative upload server available for %s.", item.file.name)
-                    continue
-                if server is not None and (
-                    item.server is None or server.origin() != item.server.origin()
-                ):
-                    servers[index] = server
-            if not servers:
-                continue
-
+        async for servers in self._recovery_servers(pending, eligible):
             # Recheck immediately before each group of parallel writes. A late
             # commit can become visible while another file is being retried.
             if not waited:

@@ -207,17 +207,43 @@ class TimeoutRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.node.await_count, 5)
         self.assertTrue(await self.client.verify(results))
 
-    async def test_no_healthy_server_in_either_round_leaves_file_pending(self):
+    async def test_no_healthy_server_after_final_selection_leaves_file_pending(self):
         cooling = self.node.return_value
         for _ in range(3):
             self.client._record_failure(cooling.url, "Timeout")
         self.pages = [[]]
         with self.assertRaisesRegex(UploadSyncError, "Still deferred"):
             await self.client.upload(self.folder)
-        self.assertEqual(self.node.await_count, 6)
+        self.assertEqual(self.node.await_count, 9)
         self.assertEqual(self.posts, [])
         self.assertEqual(self.saved, [])
         self.assertEqual(len(self.reads), 1)
+
+    async def test_final_selection_waits_once_for_all_deferred_groups(self):
+        healthy = await self.alternative()
+        cooling = self.node.return_value
+        for _ in range(3):
+            self.client._record_failure(cooling.url, "HTTP 502")
+        (self.folder / "z.jpg").write_bytes(b"xyz")
+        self.config.concurrent_uploads = 1
+        self.config.retries = 1
+        self.config.delay = 3
+        self.node.side_effect = [cooling] * 12 + [healthy, healthy]
+        self.pages = [[], [], [self.entry()], [self.entry(), self.entry(8, original="z.jpg")]]
+
+        with (
+            patch("bunkr.uploader.asyncio.sleep") as sleep,
+            patch("bunkr.uploader.progress.phase") as phase,
+        ):
+            results = await self.client.upload(self.folder)
+        phase.assert_any_call("Round 2", "Final server selection", delay=3)
+        self.assertEqual([c.args[0] for c in sleep.await_args_list if c.args[0]], [3])
+        self.assertTrue(await self.client.verify(results))
+        self.assertEqual(self.node.await_count, 14)
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.replays, [self.path.name, "z.jpg"])
+        self.assertEqual(self.saved, results)
+        self.assertEqual(self.client.summary.pending, 0)
 
     async def test_deferred_file_appearing_in_album_is_not_sent_or_claimed(self):
         healthy = await self.alternative()
@@ -260,6 +286,91 @@ class TimeoutRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.saved, results)
         self.assertEqual(len(results), 1)
         self.assertEqual(self.node.await_count, 2)
+
+    async def test_final_selection_retries_only_the_file_that_lacked_a_server(self):
+        healthy = await self.alternative()
+        (self.folder / "z.jpg").write_bytes(b"xyz")
+        self.status = 502
+        # Both writes lose their replies. Only z.jpg gets an alternative
+        # during the first selection. The other file gets one on the last pass.
+        self.node.side_effect = [self.node.return_value] * 5 + [healthy, healthy]
+        first = self.entry(8, original="z.jpg")
+        self.pages = [[]] * 7 + [[first], [first, self.entry()]]
+
+        results = await self.client.upload(self.folder)
+        self.assertTrue(await self.client.verify(results))
+        self.assertEqual(self.node.await_count, 7)
+        self.assertEqual(self.posts, ["direct", "direct"])
+        self.assertEqual(self.replays, ["z.jpg", self.path.name])
+        self.assertEqual([r.file.name for r in results], [self.path.name, "z.jpg"])
+        self.assertEqual(len(self.saved), 2)
+        self.assertEqual(self.client.summary.pending, 0)
+
+    async def test_final_selection_skips_files_confirmed_by_another_group(self):
+        healthy = await self.alternative()
+        (self.folder / "z.jpg").write_bytes(b"xyz")
+        self.node.side_effect = [self.node.return_value] * 5 + [healthy]
+        self.pages = [[]] * 5 + [[self.entry()], [self.entry(), self.entry(8, original="z.jpg")]]
+
+        results = await self.client.upload(self.folder)
+        self.assertTrue(await self.client.verify(results))
+        self.assertEqual(self.node.await_count, 6)
+        self.assertEqual(self.replays, ["z.jpg"])
+        self.assertEqual(results[0].result.files[0].recovered_id, 7)
+        self.assertEqual(len(self.saved), 2)
+
+    async def test_final_selection_checks_for_late_commit_before_resending(self):
+        healthy = await self.alternative()
+        self.status = 502
+        self.node.side_effect = [self.node.return_value] * 4 + [healthy]
+        self.pages = [[]] * 6 + [[self.entry()], [self.entry()]]
+
+        results = await self.client.upload(self.folder)
+        self.assertTrue(await self.client.verify(results))
+        self.assertEqual(self.node.await_count, 5)
+        self.assertEqual(self.posts, ["direct"])
+        self.assertEqual(self.replays, [])
+        self.assertEqual(results[0].result.files[0].recovered_id, 7)
+        self.assertEqual(self.saved, results)
+
+    async def test_final_selection_stops_on_incomplete_destination(self):
+        healthy = await self.alternative()
+        self.node.side_effect = [self.node.return_value] * 4 + [healthy]
+        known = self.entry(11, original="earlier.jpg")
+        self.pages = [[known]] * 5 + [[]]
+
+        with self.assertRaisesRegex(UploadSyncError, "No automatic resend"):
+            await self.client.upload(self.folder)
+        self.assertEqual(self.node.await_count, 5)
+        self.assertFalse(self.pages)
+        self.assertEqual(self.posts, ["direct"])
+        self.assertFalse(self.replays)
+        self.assertFalse(self.saved)
+
+    async def test_final_selection_never_reuses_the_uncertain_server(self):
+        await self.alternative()
+        self.node.side_effect = None
+        self.config.retries = 5
+        self.status = 502
+        self.pages = [[]] * 6
+
+        with self.assertRaisesRegex(UploadSyncError, "No automatic resend"):
+            await self.client.upload(self.folder)
+        self.assertEqual(self.node.await_count, 7)
+        self.assertEqual(self.posts, ["direct"])
+        self.assertFalse(self.saved)
+        self.assertEqual(self.client.summary.pending, 1)
+
+    async def test_lookup_error_does_not_trigger_final_selection(self):
+        healthy = await self.alternative()
+        self.node.side_effect = [self.node.return_value, RuntimeError("lookup failed"), healthy]
+        self.pages = [[]] * 5
+
+        with self.assertRaisesRegex(UploadSyncError, "No automatic resend"):
+            await self.client.upload(self.folder)
+        self.assertEqual(self.node.await_count, 2)
+        self.assertEqual(self.posts, ["direct"])
+        self.assertFalse(self.replays)
 
     async def test_late_commit_in_last_check_prevents_second_post(self):
         await self.alternative()

@@ -155,9 +155,13 @@ attempts. During the second round, the uploader requests a server again
 and rechecks the destination before sending. A file that has never been
 sent still gets its first attempt even with `--retries 1`.
 
-If no server is available in the second round, the file stays pending. The
-command reports the pending files and exits with status 1. Run the same
-command again later to sync and resume.
+If the second round offers only servers on cooldown or the server that lost
+the reply, the uploader finishes the other groups and waits `--delay` once.
+It then makes up to three final server lookups per affected file and checks
+the destination again before sending. This does not increase `--retries` or
+allow a second resend. If no eligible server is available, the file stays
+pending and the command exits with status 1. Run the same command again
+later to sync and resume.
 
 On Windows the CLI stores empty marker files in
 `%LOCALAPPDATA%\bunkr\cooldowns`. Other systems use
