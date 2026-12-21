@@ -261,18 +261,45 @@ content. These settings do not guarantee that individual file links are private.
 
 ## TODO
 
-- [X] Slit API and UploadClient
-- [X] Migrate to aiohttp
-- [X] Upload logging
-- [X] Replace tqdm with rich progress
-- [X] Skipping files already present in the destination
-- [X] Private and public directory uploads
-- [ ] Update README
-- [X] Make it work
-- [ ] Add file zipping and cleanup
-- [ ] Add tests
-- [ ] Add github runners for tests
-- [X] Recursive directory upload support
+### Next steps
+
+- [ ] Compare `-c 1` with `-c 2` for large files and `-c 2` with `-c 3` for
+  small files.
+  Measure verified bytes per second, retries and timeouts under similar network
+  conditions.
+- [ ] Use those results to evaluate adaptive concurrency when the user omits
+  `-c`.
+- [ ] Avoid resending files that Bunkr accepted but the target album still does
+  not list on the next run.
+
+### Live testing
+
+- [ ] Confirm that `--auto-album --recurse` puts files from all subfolders in
+  one album.
+- [ ] Verify that active cooldowns survive a restart and repeated failures
+  extend them to 10 and then 20 minutes.
+- [ ] Confirm that smaller chunks allow an upload to finish after HTTP 413.
+
+### Under consideration
+
+- [ ] Investigate why the API and dashboard sometimes disagree about which album
+  contains a file.
+- [ ] Identify files in other albums by ID and size without moving them.
+- [ ] Add optional ZIP compression and clean up temporary archives.
+
+### Completed
+
+- [x] Separate the API client from the uploader and migrate to `aiohttp`.
+- [x] Support recursive uploads, public and private albums, and selection by
+  name, ID or folder name.
+- [x] Skip files already in the destination and detect local duplicates by
+  content.
+- [x] Show live progress with Rich, verify uploads and save results in JSONL.
+- [x] Switch servers after HTTP 502 and apply progressive cooldowns.
+- [x] Check pending uploads every 60 seconds while the queue is busy and check
+  again before retrying.
+- [x] Document installation, updates and upload options.
+- [x] Run automated tests and Ruff checks in GitHub Actions.
 
 ## Acknowledgments
 
