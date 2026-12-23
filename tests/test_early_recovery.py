@@ -192,22 +192,25 @@ class EarlyRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.summary.pending, 1)
         self.assertEqual(len(self.saved), 1)
 
-    async def test_incomplete_preflight_blocks_early_retry(self):
+    async def test_transiently_incomplete_preflight_resumes_after_fresh_read(self):
         known = self.row("known.jpg")
 
         def listing(_):
             if self.listing.await_count == 6:
                 self.release.set()
                 return []
+            if self.listing.await_count == 7:
+                self.assertEqual(len(self.calls), 2)
             return [known, *self.rows]
 
         self.listing.side_effect = listing
-        with self.assertRaisesRegex(UploadSyncError, "Could not confirm a.jpg"):
-            await asyncio.wait_for(self.client.upload(self.folder), 3)
+        results = await asyncio.wait_for(self.client.upload(self.folder), 3)
+        self.assertEqual(self.listing.await_count, 7)
         self.assertEqual(self.node.await_count, 3)
-        self.assertEqual(len(self.calls), 2)
-        self.assertEqual(self.client.summary.pending, 1)
-        self.assertEqual(self.client.summary.verification.present, 1)
+        self.assertEqual(self.calls[-1], ("a.jpg", "second.example"))
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.client.summary.pending, 0)
+        self.assertTrue(await self.client.verify(results))
 
     async def test_refresh_preflight_if_sibling_finishes_during_read(self):
         async def listing(_):
@@ -262,7 +265,7 @@ class EarlyRecoveryTests(unittest.IsolatedAsyncioTestCase):
         known = self.row("known.jpg")
 
         def listing(_):
-            if self.listing.await_count == 6:
+            if self.listing.await_count >= 6:
                 self.release.set()
                 return []
             return [known]
@@ -270,7 +273,7 @@ class EarlyRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.listing.side_effect = listing
         with self.assertRaisesRegex(UploadSyncError, "Could not confirm a.jpg"):
             await asyncio.wait_for(self.client.upload(self.folder), 3)
-        self.assertEqual(self.node.await_count, 3)
+        self.assertEqual(self.node.await_count, 4)
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.client.summary.pending, 2)
 

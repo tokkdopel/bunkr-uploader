@@ -137,6 +137,19 @@ class TimeoutRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.node.side_effect = [self.node.return_value] * count + [node] * count
         return node
 
+    async def test_reused_url_does_not_block_retry_of_another_file(self):
+        alternative = await self.alternative(count=2)
+        (self.folder / "z.jpg").write_bytes(b"xyz")
+        existing = self.entry(7, original="renamed.jpeg")
+        self.pages = [[existing]] * 6 + [[existing, self.entry(8, original="z.jpg")]]
+        self.node.side_effect = [alternative, self.node.return_value, alternative]
+        results = await self.client.upload(self.folder)
+        self.assertEqual(self.posts, ["direct"])
+        self.assertEqual(self.replays, [self.path.name, "z.jpg"])
+        self.assertTrue(await self.client.verify(results))
+        self.assertEqual(self.client.summary.verification.reused, 1)
+        self.assertEqual(self.client.summary.pending, 0)
+
     async def test_batch_defers_two_files_after_three_gateway_failures(self):
         # 38 local files, one duplicate. The fourth and fifth selections each
         # exhaust three node lookups before another worker gets a healthy node.
@@ -337,7 +350,7 @@ class TimeoutRecoveryTests(unittest.IsolatedAsyncioTestCase):
         healthy = await self.alternative()
         self.node.side_effect = [self.node.return_value] * 4 + [healthy]
         known = self.entry(11, original="earlier.jpg")
-        self.pages = [[known]] * 5 + [[]]
+        self.pages = [[known]] * 5 + [[], []]
 
         with self.assertRaisesRegex(UploadSyncError, "No automatic resend"):
             await self.client.upload(self.folder)
@@ -470,12 +483,22 @@ class TimeoutRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_incomplete_destination_snapshot_blocks_retry(self):
         await self.alternative()
         known = self.entry(11, original="earlier.jpg")
-        self.pages = [[known]] * 5 + [[]]
+        self.pages = [[known]] * 5 + [[], []]
         with self.assertRaises(UploadSyncError):
             await self.client.upload(self.folder)
         self.assertEqual(self.posts, ["direct"])
         self.assertFalse(self.replays)
         self.assertFalse(self.saved)
+        self.assertFalse(self.pages)
+
+    async def test_final_refresh_finds_late_commit_in_restored_snapshot(self):
+        await self.alternative()
+        known = self.entry(11, original="earlier.jpg")
+        self.pages = [[known]] * 5 + [[], [known, self.entry()]]
+        results = await self.client.upload(self.folder)
+        self.assertEqual(results[0].result.files[0].recovered_id, 7)
+        self.assertEqual(self.posts, ["direct"])
+        self.assertFalse(self.replays)
         self.assertFalse(self.pages)
 
     async def test_pending_aliases_cannot_be_safely_retried(self):

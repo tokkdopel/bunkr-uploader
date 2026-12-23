@@ -148,7 +148,8 @@ seconds. If files still appear to be missing, the uploader looks for a
 different eligible server. It waits at least 8 more seconds before
 the second round and refreshes the destination before each group of parallel
 uploads. Files that have appeared in the meantime are confirmed without
-another upload.
+another upload. If the listing temporarily omits earlier files, retries pause
+until a fresh check confirms them.
 
 Each uncertain write gets at most one more upload attempt within `--retries`.
 With `--retries 1`, files already attempted are never resent. The uploader skips the retry if
@@ -163,8 +164,8 @@ the destination to settle before running the same command again.
 
 ### Server cooldowns
 
-Three consecutive HTTP 502 responses or three consecutive timeouts on one
-server trigger a five-minute cooldown. Another full streak within five minutes
+Three consecutive failures of the same kind on one server (HTTP 500, HTTP 502
+or timeout) trigger a five-minute cooldown. Another full streak within five minutes
 of expiry doubles the next cooldown to 10 minutes, then 20 minutes at most.
 A successful new upload or five minutes without another full streak after
 expiry resets the next cooldown to five minutes.
@@ -230,7 +231,10 @@ file leaves the remote copy intact. An interrupted file starts over on the next 
 
 ## Upload verification
 
-After the batch, the CLI checks accepted files against new destination IDs.
+After the batch, the CLI checks accepted files against the destination.
+If Bunkr returns a link to an existing file, the uploader verifies that the
+link identifies one file in the same destination with the exact byte size.
+This also works when the local filename differs.
 Files skipped during sync are excluded. A file confirmed by the listing gets
 one JSONL record even if the listing has no link. The batch summary counts
 unconfirmed uploads separately from failed uploads.
@@ -307,7 +311,7 @@ content. These settings do not guarantee that individual file links are private.
 - [x] Skip files already in the destination and detect local duplicates by
   content.
 - [x] Show live progress with Rich, verify uploads and save results in JSONL.
-- [x] Switch servers after HTTP 502 and apply progressive cooldowns.
+- [x] Apply progressive cooldowns after repeated HTTP 500, HTTP 502 or timeout errors.
 - [x] Check pending uploads every 60 seconds while the queue is busy and check
   again before retrying.
 - [x] Document installation, updates and upload options.

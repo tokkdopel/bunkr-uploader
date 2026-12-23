@@ -203,6 +203,32 @@ class PeriodicRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual(self.saved, self.names)
         self.assertTrue(await self.client.verify(results))
 
+    async def test_stale_preflight_releases_unsent_files_for_next_periodic_check(self):
+        stale = asyncio.Event()
+        refreshed = asyncio.Event()
+
+        async def listing(album_id):
+            rows = await self.list_uploads(album_id)
+            if rows and not stale.is_set():
+                stale.set()
+                return []
+            if stale.is_set():
+                refreshed.set()
+            return rows
+
+        self.listing.side_effect = listing
+        await self.start(1)
+        await asyncio.wait_for(self.checked.wait(), WATCHDOG)
+        self.permits.release()
+        await asyncio.wait_for(stale.wait(), WATCHDOG)
+        self.assertFalse(self.retried.is_set())
+        await asyncio.wait_for(refreshed.wait(), WATCHDOG)
+        await self.wait_for_retry()
+        results = await self.finish()
+        self.assertEqual(self.writes["a.jpg"], ["first.example", "second.example"])
+        self.assertCountEqual(self.saved, self.names)
+        self.assertTrue(await self.client.verify(results))
+
     async def test_late_commit_while_slot_is_busy_prevents_resend(self):
         await self.start(1)
         await asyncio.wait_for(self.checked.wait(), WATCHDOG)

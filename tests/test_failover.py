@@ -14,7 +14,7 @@ from bunkr.api import BunkrAPI, _create_chunk_form
 from bunkr.api.errors import UploadSyncError
 from bunkr.api.upload import FileUpload
 from bunkr.config import Config
-from bunkr.uploader import BunkrUploader
+from bunkr.uploader import BunkrUploader, _PendingUpload
 
 FIRST = URL("https://first.example/api/")
 SECOND = URL("https://second.example/api/")
@@ -248,6 +248,22 @@ class CooldownTests(unittest.IsolatedAsyncioTestCase):
         selected = await self.client._request_upload_server(previous=previous, recovery=recovery)
         self.assertEqual(self.request.await_count - before, len(nodes))
         return selected
+
+    async def test_repeated_500_cools_only_the_failing_node_and_keeps_writes_pending(self):
+        with patch("bunkr.uploader.progress.note") as note:
+            for _ in range(2):
+                self.request.side_effect = [http_error(500)]
+                result = await self.client._upload(self.sample(), FIRST)
+                self.assertIsInstance(result, _PendingUpload)
+                self.assertEqual(await self.select(SAME_NODE), FIRST)
+            await self.succeed(SECOND)
+            self.request.side_effect = [http_error(500)]
+            result = await self.client._upload(self.sample(), FIRST)
+            self.assertIsInstance(result, _PendingUpload)
+            note.assert_any_call("Cooldown", f"{FIRST.host}  /  HTTP 500  /  300s")
+            self.assertEqual(await self.select(SAME_NODE, NEW_NODE), SECOND)
+            self.clock.return_value = 400
+            self.assertEqual(await self.select(SAME_NODE), FIRST)
 
     async def test_third_502_on_last_attempt_starts_five_minute_cooldown(self):
         await self.fail(FIRST)

@@ -15,10 +15,6 @@ if TYPE_CHECKING:
     from bunkr.api.upload import Chunk, FileUpload
 
 
-def is_bad_gateway(error: BaseException | None) -> bool:
-    return isinstance(error, ClientResponseError) and error.status == 502
-
-
 def is_payload_too_large(error: BaseException | None) -> bool:
     return isinstance(error, ClientResponseError) and error.status == 413
 

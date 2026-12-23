@@ -22,7 +22,6 @@ from bunkr.api.errors import (
     NodeUnavailableError,
     UploadSyncError,
     connection_setup_failed,
-    is_bad_gateway,
     is_payload_too_large,
     is_timeout,
     may_have_committed,
@@ -127,6 +126,7 @@ class _PeriodicRecovery:
     remaining: int = 0
     tasks: asyncio.TaskGroup = dataclasses.field(default_factory=asyncio.TaskGroup)
     pending: dict[int, _PendingUpload] = dataclasses.field(default_factory=dict)
+    reserved: set[int] = dataclasses.field(default_factory=set)
     ready: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     slot_ready: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
 
@@ -413,7 +413,7 @@ class BunkrUploader(ApiProxy):
     async def _preflight(
         self, outcomes: list[_Outcome], pending: dict[int, _PendingUpload], album_id: str | None
     ) -> bool:
-        """Refresh once if the listing predates a concurrent acceptance."""
+        """Require a complete snapshot before each group of writes."""
         for attempt in range(2):
             # Dispatch can append new first attempts while the listing is read.
             accepted_before = {
@@ -424,21 +424,29 @@ class BunkrUploader(ApiProxy):
                 remote = await self._api.list_uploads(album_id)
             except (ClientError, TimeoutError, ValueError):
                 logger.warning("Destination check unavailable. Skipping remaining retries.")
+                self._retry_blocked = True
                 return False
             self._apply_listing(outcomes, pending, remote, indices=indices)
             if self._nodes_offline or self._sync_error:
                 return False
-            if not self._initial_ids.issubset({row.id for row in remote}):
+            if self._initial_ids.issubset({row.id for row in remote}):
+                accepted = [
+                    r for r in outcomes if isinstance(r, FileUploadResult) and r.result.success
+                ]
+                missing = missing_uploads(accepted, remote, initial_ids=self._initial_ids)
+                if not missing:
+                    return True
+                # Refresh immediately if only concurrent acceptances are missing.
+                if not attempt and all(id(r) not in accepted_before for r in missing):
+                    continue
+            if attempt or self._periodic or not pending:
                 break
-            accepted = [r for r in outcomes if isinstance(r, FileUploadResult) and r.result.success]
-            new_rows = [row for row in remote if row.id not in self._initial_ids]
-            missing = missing_uploads(accepted, new_rows)
-            if not missing:
-                return True
-            # A missing earlier acceptance is unsafe even if another file just finished.
-            if attempt or any(id(r) in accepted_before for r in missing):
-                break
-        logger.warning("Destination listing changed. Skipping remaining retries.")
+            # At drain there is no next timer tick. Allow one delayed read.
+            wait = max(_RECHECK_DELAY, self.config.delay)
+            self._recovery_phase("Checking", "Rechecking destination", delay=wait)
+            await asyncio.sleep(wait)
+        logger.warning("Destination listing changed. Pausing retries until a consistent check.")
+        self._recovery_phase("Checking", "Waiting for a consistent destination listing")
         return False
 
     def _retry_delay(self, pending: dict[int, _PendingUpload], eligible: list[int]) -> float:
@@ -510,7 +518,6 @@ class BunkrUploader(ApiProxy):
                     return True
                 self._recovery_phase("Round 2", "Checking destination before upload")
                 if not await self._preflight(outcomes, pending, album_id):
-                    self._retry_blocked = True
                     return False
 
             # Never wait for another slot after reading the destination. Leave
@@ -563,6 +570,7 @@ class BunkrUploader(ApiProxy):
             for i, item in pending.items()
             if not item.unsafe
             and not item.retry_closed
+            and not (self._periodic and i in self._periodic.reserved)
             and item.attempts < self.config.retries
             and (
                 item.deferred
@@ -577,8 +585,7 @@ class BunkrUploader(ApiProxy):
         if self._periodic:
             # Reserve this recovery pass before yielding to another check. Keep
             # waiting candidates visible until their upload actually starts.
-            for index in eligible:
-                pending[index].retry_closed = True
+            self._periodic.reserved.update(eligible)
             pending = self._periodic.pending
         async for servers in self._recovery_servers(pending, eligible, outcomes):
             # Recheck immediately before each group of parallel writes. A late
@@ -591,13 +598,19 @@ class BunkrUploader(ApiProxy):
                 waited = True
             while servers:
                 if not await self._retry_group(outcomes, pending, album_id, servers, uncertain):
+                    # A stale read consumed no writes. Already dispatched retries
+                    # own their outcomes and return with retry_closed set.
+                    if self._periodic:
+                        self._periodic.reserved.difference_update(eligible)
                     return uncertain
         if self._periodic:
-            # No usable server means a deferred file still has its first send.
+            self._periodic.reserved.difference_update(eligible)
+            # Preserve the selection budget for uncertain writes. A deferred
+            # file still has its first send when a node becomes available.
             for index in eligible:
                 item = pending.get(index)
-                if item is not None and item.deferred:
-                    item.retry_closed = False
+                if item is not None:
+                    item.retry_closed = not item.deferred
         return uncertain
 
     async def _recover_pending(
@@ -698,8 +711,8 @@ class BunkrUploader(ApiProxy):
                 status = cause.status if isinstance(cause, ClientResponseError) else None
                 detail = f"HTTP {status}" if status else type(cause).__name__
                 reason = None
-                if is_bad_gateway(cause):
-                    reason = "HTTP 502"
+                if status in (500, 502):
+                    reason = detail
                 elif is_timeout(cause):
                     reason = "Timeout"
                 if reason:

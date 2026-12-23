@@ -110,29 +110,41 @@ def deduplicate_uploads(
 
 
 def missing_uploads(
-    results: list[FileUploadResult], remote: list[ListedUpload]
+    results: list[FileUploadResult],
+    remote: list[ListedUpload],
+    *,
+    initial_ids: set[int] | None = None,
 ) -> list[FileUploadResult]:
     """Block automatic retries if any accepted file lacks an exact match."""
-    missing, mismatches, _ = _match_uploads(results, remote)
+    missing, mismatches, _, _ = _match_uploads(results, remote, initial_ids)
     return missing + [result for result, _ in mismatches]
 
 
 def _match_uploads(
-    results: list[FileUploadResult], remote: list[ListedUpload]
-) -> tuple[list[FileUploadResult], list[tuple[FileUploadResult, int]], set[int]]:
+    results: list[FileUploadResult], remote: list[ListedUpload], initial_ids: set[int] | None
+) -> tuple[list[FileUploadResult], list[tuple[FileUploadResult, int]], set[int], int]:
+    initial_ids = initial_ids or set()
     local_names = {
         (name, r.file.size) for r in results for name in {r.file.name, r.file.upload_name}
     }
-    by_id = {file.id: file for file in remote}
-    by_slug = {file.slug: file for file in remote if file.slug}
+    by_id = {}
+    by_slug = defaultdict(list)
     by_name = defaultdict(list)
     for file in remote:
+        if file.slug:
+            by_slug[file.slug].append(file)
+        # Only a successful upload response can identify a reused file.
+        # Names and IDs recovered from a listing must refer to new entries.
+        if file.id in initial_ids:
+            continue
+        by_id[file.id] = file
         for name in {file.original, file.name}:
             if name:
                 key = name if (name, file.size) in local_names else unquote(name)
                 by_name[key, file.size].append(file)
 
     used = set()
+    reused = 0
     missing = []
     mismatches = []
     fallback = []
@@ -142,15 +154,27 @@ def _match_uploads(
             continue
         response = result.result.files[0]
         url = response.url
-        slug = url.name if url and url.path.startswith("/f/") else None
-        match = (
-            by_id.get(response.recovered_id)
-            if response.recovered_id is not None
-            else by_slug.get(slug)
-        )
-        if not match and response.recovered_id is None:
-            fallback.append((result, slug))
-            continue
+        if response.recovered_id is not None:
+            match = by_id.get(response.recovered_id)
+        else:
+            slug = url.name if url and url.name and url.raw_path == f"/f/{url.name}" else None
+            candidates = by_slug.get(slug) if slug else None
+            if not candidates:
+                fallback.append((result, slug))
+                continue
+            if len(candidates) != 1:
+                missing.append(result)
+                continue
+            match = candidates[0]
+            if match.id in initial_ids and (
+                not result.result.success
+                or not response.success
+                or not url
+                or url.scheme != "https"
+                or str(match.albumid or "") != (result.file.album_id or "")
+            ):
+                missing.append(result)
+                continue
         if not match or match.id in used:
             missing.append(result)
             continue
@@ -158,6 +182,8 @@ def _match_uploads(
         # Only an ID or slug can identify an upload independently of its size.
         if match.size != result.file.size:
             mismatches.append((result, match.size))
+        elif match.id in initial_ids:
+            reused += 1
 
     # Reserve all identified rows before matching names, even if their sizes differ.
     for result, slug in fallback:
@@ -175,7 +201,7 @@ def _match_uploads(
             used.add(match.id)
         else:
             missing.append(result)
-    return missing, mismatches, used
+    return missing, mismatches, used, reused
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +211,7 @@ class Verification:
     missing: int = 0
     mismatches: int = 0
     extra: int = 0
+    reused: int = 0
 
     @property
     def ok(self) -> bool:
@@ -223,14 +250,13 @@ async def check_uploads(
                 logger.error("Verification incomplete for %s (%s)", destination, type(exc).__name__)
                 return None
         else:
-            if initial_ids is not None:
-                remote = [row for row in remote if row.id not in initial_ids]
-            missing, mismatches, used = _match_uploads(accepted, remote)
+            missing, mismatches, used, reused = _match_uploads(accepted, remote, initial_ids)
             if initial_ids is not None:
                 extra = {
                     row.id
                     for row in remote
-                    if row.id not in used
+                    if row.id not in initial_ids
+                    and row.id not in used
                     and (name := row.original or row.name)
                     and ((name, row.size) in names or (unquote(name), row.size) in names)
                 }
@@ -247,6 +273,8 @@ async def check_uploads(
             result.file.size,
             size,
         )
+    if reused:
+        logger.debug("Confirmed %d reused file(s) by URL in %s", reused, destination)
     report = Verification(
         present=len(accepted) - len(missing) - len(mismatches),
         verified_bytes=(
@@ -257,6 +285,7 @@ async def check_uploads(
         missing=len(missing),
         mismatches=len(mismatches),
         extra=len(extra),
+        reused=reused,
     )
     logger.info(
         "Verified %s | Present: %d/%d | Missing: %d%s",

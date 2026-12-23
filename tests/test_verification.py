@@ -10,7 +10,7 @@ from bunkr.api.responses import FileResponse, ListedUpload, UploadResponse
 from bunkr.api.upload import FileUpload
 from bunkr.config import Config
 from bunkr.uploader import BunkrUploader, FileUploadResult, _get_files
-from bunkr.verification import missing_uploads, verify_uploads
+from bunkr.verification import check_uploads, missing_uploads, verify_uploads
 
 
 def accepted(index):
@@ -25,6 +25,48 @@ def listed(index):
 
 
 class VerificationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_existing_file_confirmed_by_returned_url_despite_renaming(self):
+        api = AsyncMock(spec=BunkrAPI)
+        existing = listed(1)
+        existing.original = "previous.jpeg"
+        unrelated = listed(3)
+        unrelated.original = accepted(2).file.name
+        api.list_uploads.return_value = [existing, listed(2), unrelated]
+        report = await check_uploads(api, [accepted(1), accepted(2)], initial_ids={1, 3})
+        self.assertTrue(report.ok)
+        self.assertEqual((report.present, report.reused, report.verified_bytes), (2, 1, 200))
+        api.list_uploads.assert_awaited_once_with("42")
+
+    def test_existing_file_needs_unique_returned_link_in_same_album(self):
+        item = accepted(1)
+        row = listed(1)
+        row.original = item.file.name
+        for changes in ({"slug": None}, {"slug": "other"}, {"albumid": 43}):
+            with self.subTest(changes=changes):
+                other = row.model_copy(update=changes)
+                self.assertEqual(missing_uploads([item], [other], initial_ids={1}), [item])
+        collision = row.model_copy(update={"id": 2})
+        self.assertEqual(missing_uploads([item], [row, collision], initial_ids={1}), [item])
+        another = accepted(1)
+        self.assertEqual(missing_uploads([item, another], [row], initial_ids={1}), [another])
+        for link in ("https://example.test/f/nested/1", "http://example.test/f/1", None):
+            item.result.files[0] = FileResponse(name="same.jpg", url=link)
+            self.assertEqual(missing_uploads([item], [row], initial_ids={1}), [item])
+        item.result.files[0] = FileResponse(name="same.jpg", url=None, recovered_id=1)
+        self.assertEqual(missing_uploads([item], [row], initial_ids={1}), [item])
+
+    @patch("bunkr.verification.asyncio.sleep")
+    async def test_reused_url_with_wrong_size_blocks_retry_and_verification(self, _sleep):
+        item = accepted(1)
+        row = listed(1)
+        row.size += 1
+        api = AsyncMock(spec=BunkrAPI)
+        api.list_uploads.return_value = [row]
+        self.assertEqual(missing_uploads([item], [row], initial_ids={1}), [item])
+        report = await check_uploads(api, [item], initial_ids={1})
+        self.assertFalse(report.ok)
+        self.assertEqual((report.reused, report.mismatches, report.verified_bytes), (0, 1, 0))
+
     @patch("bunkr.verification.asyncio.sleep")
     async def test_cli_verifies_after_printing_links_and_exits_on_missing(self, _sleep):
         item = accepted(1)

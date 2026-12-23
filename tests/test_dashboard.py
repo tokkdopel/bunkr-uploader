@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 from io import StringIO
@@ -47,6 +48,32 @@ def frame(display):
 
 
 class DashboardTests(unittest.TestCase):
+    def test_windows_terminal_redraws_from_home_and_restores_on_cancel(self):
+        console = terminal()
+        with (
+            patch.dict(os.environ, WT_SESSION="example"),
+            patch.object(progress, "CONSOLE", console),
+        ):
+            display = progress.UploadProgress(332, "Demo", 87)
+            display.live.auto_refresh = False
+            for index in range(80):
+                display.pending[index] = f"pending-{index}.jpg"
+            with self.assertRaises(asyncio.CancelledError), display:
+                display.add_task("active.mp4", total=100, completed=40, server="first.example")
+                for width, height in [(120, 29), (211, 54), (120, 29)]:
+                    console.width, console.height = width, height
+                    display.refresh()
+                    screen = console.file.getvalue().rsplit("\x1b[H", 1)[-1]
+                    self.assertEqual(screen.count("BUNKR"), 1)
+                    self.assertEqual(len(screen.splitlines()), height)
+                    self.assertIn("active.mp4", screen)
+                    self.assertIn("Pending 80", screen)
+                raise asyncio.CancelledError
+        output = console.file.getvalue()
+        self.assertEqual(output.count("\x1b[?1049h"), 1)
+        self.assertEqual(output.count("\x1b[?1049l"), 1)
+        self.assertFalse(console.is_alt_screen)
+
     def test_rejections_fit_both_panel_sizes_and_do_not_advance_the_batch(self):
         for width, height, count, label in [
             (120, 30, 1, "Rejected"),

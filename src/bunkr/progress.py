@@ -1,5 +1,6 @@
 import contextlib
 import dataclasses
+import os
 from collections.abc import Callable, Generator
 from contextvars import ContextVar
 from itertools import islice
@@ -10,6 +11,7 @@ from typing import TYPE_CHECKING, Self
 
 from rich import filesize
 from rich.console import Group
+from rich.live import Live
 from rich.panel import Panel
 from rich.progress import (
     DownloadColumn,
@@ -89,6 +91,10 @@ class UploadProgress(Progress):
         self.amount = DownloadColumn()
         self.eta = TimeRemainingColumn()
         super().__init__(console=CONSOLE, disable=not CONSOLE.is_interactive, transient=True)
+        if total and not self.disable and not CONSOLE.legacy_windows and os.getenv("WT_SESSION"):
+            # Windows Terminal reflows the old lines on resize. Redraw from
+            # home in a temporary buffer rather than moving up by the old height.
+            self.live = Live(console=CONSOLE, screen=True, get_renderable=self.get_renderable)
 
     def note(self, label: str, detail: str, style: str = "yellow") -> None:
         event = _Event(int(monotonic() - self.started), label, detail, style)
