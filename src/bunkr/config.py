@@ -17,8 +17,10 @@ class Config(BaseModel, defer_build=True):
     auto_album: Annotated[bool, Parameter(negative_bool=[])] = False
     "Create or reuse an album named after the input folder. Use instead of -n or -a."
 
-    concurrent_uploads: Annotated[int, Parameter(alias="-c")] = Field(2, gt=0, le=50)
-    "Maximum parallel uploads to do at once"
+    concurrent_uploads: Annotated[int, Parameter(alias="-c", show_default=False)] = Field(
+        2, gt=0, le=50
+    )
+    "Set a fixed limit of 1 to 50 uploads. Omit to adapt between 1 and 3, starting at 2."
 
     chunk_size: ByteSize | None = Field(default=None, gt=0)
     "Size of chunks to use for uploads. 0 or `None` will use the server's maximum chunk size"

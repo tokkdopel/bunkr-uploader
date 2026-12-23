@@ -82,6 +82,18 @@ two uploads at a time and waits three seconds between failed attempts.
 bunkr upload -n "Summer trip" --recurse -c 2 --retries 5 --chunk-retries 5 --delay 3 "D:\Photos\Summer trip"
 ```
 
+### Adaptive concurrency (experimental)
+
+Omit `-c` to start with two parallel uploads. On longer batches, the uploader
+tries three slots for mostly direct uploads or one for mostly chunked uploads.
+It compares the estimated transfer rate with the two-slot baseline and returns
+to two if the gain falls below 10%. Timeouts on different servers within a
+minute can also lower the limit. Active uploads always finish their attempt.
+
+Look for `Parallel` in **Recent activity** when the limit changes. A trial can
+slow down a batch. Use `-c 2` to keep the previous fixed limit or `-c 1` to
+upload one file at a time.
+
 ### Automatic recovery from HTTP 413
 
 If a server rejects a file or chunk as too large, the uploader restarts that
@@ -248,7 +260,7 @@ in the current working directory. Folder uploads skip these files and
 | `--auto-album` | Use the input folder's name. Cannot be combined with `-n` or `-a`. | Off |
 | `--public`, `--no-public` | Enable or disable the public link and public listing for new albums. | Enabled |
 | `--recurse` | Include files in subfolders | Off |
-| `-c`, `--concurrent-uploads` | Number of parallel uploads (1–50) | 2 |
+| `-c`, `--concurrent-uploads` | Fixed number of parallel uploads (1–50) | Adaptive (1–3, starts at 2) |
 | `--chunk-size` | Size of each chunk for large files | Server maximum |
 | `-R`, `--retries` | Maximum attempts per file, including the first | 3 |
 | `--chunk-retries` | Maximum attempts per chunk, including the first | 2 |

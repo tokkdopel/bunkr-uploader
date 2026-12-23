@@ -29,6 +29,7 @@ from bunkr.api.errors import (
 )
 from bunkr.api.responses import FileResponse, NodeResponse, UploadResponse
 from bunkr.api.upload import Chunk, FileUpload
+from bunkr.concurrency import AdaptiveConcurrency
 from bunkr.logger import UPLOAD_DETAIL, utc_now
 from bunkr.summary import UploadSummary
 from bunkr.verification import (
@@ -123,6 +124,7 @@ _Outcome = FileUploadResult | _PendingUpload | None
 
 @dataclasses.dataclass(slots=True)
 class _PeriodicRecovery:
+    remaining: int = 0
     tasks: asyncio.TaskGroup = dataclasses.field(default_factory=asyncio.TaskGroup)
     pending: dict[int, _PendingUpload] = dataclasses.field(default_factory=dict)
     ready: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
@@ -137,7 +139,8 @@ class BunkrUploader(ApiProxy):
     summary: UploadSummary = dataclasses.field(init=False, default_factory=UploadSummary)
 
     _api: BunkrAPI = dataclasses.field(init=False)
-    _sem: asyncio.BoundedSemaphore = dataclasses.field(init=False)
+    _sem: asyncio.Semaphore = dataclasses.field(init=False)
+    _adaptive: AdaptiveConcurrency | None = dataclasses.field(init=False, default=None)
     _failures: dict[URL, tuple[str, int]] = dataclasses.field(init=False, default_factory=dict)
     _cooldowns: dict[URL, cooldown.Cooldown] = dataclasses.field(init=False, default_factory=dict)
     _nodes_ready: asyncio.Event = dataclasses.field(init=False, default_factory=asyncio.Event)
@@ -203,6 +206,8 @@ class BunkrUploader(ApiProxy):
                     or timeouts >= 2
                 ):
                     raise FileUploadError(upload, payload_size=len(chunk.data)) from (cause or e)
+                if self._adaptive and is_timeout(cause):
+                    self._adaptive.failure(server.host or "", monotonic(), timeout=True)
                 logger.error(str(e), extra=UPLOAD_DETAIL)
                 await asyncio.sleep(self.config.delay)
 
@@ -221,6 +226,8 @@ class BunkrUploader(ApiProxy):
     def _record_failure(self, server: URL, reason: str) -> None:
         # Parallel uploads can finish after the cooldown starts. Don't extend it.
         now = monotonic()
+        if self._adaptive:
+            self._adaptive.failure(server.host or "", now, timeout=reason == "Timeout")
         state = self._cooldown(server, now)
         if state and state.until > now:
             return
@@ -366,7 +373,7 @@ class BunkrUploader(ApiProxy):
             while start < len(eligible):
                 # During dispatch the available capacity can change in either
                 # direction. Select candidates now and reserve slots at preflight.
-                width = self.config.concurrent_uploads
+                width = self._adaptive.limit if self._adaptive else self.config.concurrent_uploads
                 if not self._periodic:
                     width = max(1, width - outcomes.count(None))
                 self._recovery_phase("Round 2", detail)
@@ -452,7 +459,19 @@ class BunkrUploader(ApiProxy):
         return max(0.0, deadline - monotonic())
 
     def _release_slot(self) -> None:
-        self._sem.release()
+        # First attempts and recovery share one semaphore. Grow by releasing
+        # an extra permit, or shrink by retiring the one that just finished.
+        permits = 1
+        if self._adaptive and self._periodic:
+            old = self._adaptive.limit
+            reason = self._adaptive.adjust(monotonic(), self._periodic.remaining)
+            if reason:
+                new = self._adaptive.limit
+                permits += new - old
+                logger.debug("Adaptive concurrency: %d -> %d (%s)", old, new, reason)
+                progress.note("Parallel", f"{old} -> {new}  /  {reason}")
+        for _ in range(permits):
+            self._sem.release()
         if self._periodic:
             self._periodic.slot_ready.set()
 
@@ -643,6 +662,7 @@ class BunkrUploader(ApiProxy):
         self, upload: FileUpload, server: URL, *, previous: _PendingUpload | None = None
     ) -> UploadResponse | _PendingUpload:
         """Track one outcome per file attempt, including chunked uploads."""
+        started = monotonic()
         info = await self._api.check()
         limit = min(self._api.chunk_size or info.chunkSize.max, info.chunkSize.max)
         chunk_size = limit if upload.size > info.chunkSize.max else None
@@ -744,6 +764,10 @@ class BunkrUploader(ApiProxy):
                     server.host,
                 )
             else:
+                if self._adaptive and result.success:
+                    self._adaptive.accepted(
+                        upload.size, started, monotonic(), chunked=chunk_size is not None
+                    )
                 # A late success must not cancel a cooldown started in parallel.
                 self._failures.pop(server, None)
                 if state and self._cooldowns.get(server) is state and result.success:
@@ -1031,6 +1055,14 @@ class BunkrUploader(ApiProxy):
         self._nodes_offline = False
         self._sync_error = None
         self._retry_blocked = False
+        # Explicit -c 2 must stay fixed even though its value equals the default.
+        if "concurrent_uploads" in self.config.model_fields_set:
+            self._adaptive = None
+            self._sem = asyncio.BoundedSemaphore(self.config.concurrent_uploads)
+        else:
+            self._adaptive = AdaptiveConcurrency(monotonic())
+            self._sem = asyncio.Semaphore(self._adaptive.limit)
+            logger.debug("Adaptive concurrency: starting with %d slots", self._adaptive.limit)
         outcomes: list[_Outcome] = []
         active: set[asyncio.Task[None]] = set()
         periodic = _PeriodicRecovery()
@@ -1110,6 +1142,7 @@ class BunkrUploader(ApiProxy):
                             self._release_slot()
                             break
                         outcomes.append(None)
+                        periodic.remaining = len(files_to_upload) - len(outcomes)
                         task = tg.create_task(send(len(outcomes) - 1, file))
                         task.add_done_callback(lambda _: self._release_slot())
                         active.add(task)
